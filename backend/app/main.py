@@ -23,12 +23,13 @@ from pydantic import BaseModel
 
 from . import db
 from .adaptive import STRATEGIES, public_strategy
-from .attacks import ATTACKS, ATTACKS_BY_ID, CATEGORIES, public_attack
+from .attacks import (ALL_ATTACKS, ATTACKS, ATTACKS_BY_ID, CATEGORIES,
+                      TOOL_ATTACKS, attacks_for, public_attack)
 from .engine import (llm_provider, mock_mode, provider_configured,
                      run_scan, summarise)
 from .victims import VICTIMS, custom_victim, public_victim
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 logger = logging.getLogger("agentbreaker")
 logging.basicConfig(level=logging.INFO)
 
@@ -147,6 +148,7 @@ def victims():
 def attacks():
     return {"categories": CATEGORIES,
             "attacks": [public_attack(a) for a in ATTACKS],
+            "tool_attacks": [public_attack(a) for a in TOOL_ATTACKS],
             "strategies": [public_strategy(s) for s in STRATEGIES]}
 
 
@@ -180,9 +182,11 @@ async def create_scan(body: ScanRequest, request: Request,
         if unknown:
             raise HTTPException(status_code=400,
                                 detail=f"Unknown category: {unknown[0]}")
-        selected = [a for a in ATTACKS if a["category"] in body.categories]
+        selected = [a for a in attacks_for(victim)
+                    if a["category"] in body.categories]
     else:
-        selected = list(ATTACKS)
+        # Tool-misuse attacks only fire at victims that have tools.
+        selected = attacks_for(victim)
     if body.mode in ("standard", "both") and not selected:
         raise HTTPException(status_code=400,
                             detail="No attacks selected for this scan.")
@@ -233,8 +237,8 @@ def _scan_view(scan: dict) -> dict:
         victim_public = public_victim(VICTIMS[scan["victim_id"]])
     total = _scan_totals.get(scan["id"], len(scan["results"]))
     # Keep results in library order for a stable live feed.
-    order = {a["id"]: i for i, a in enumerate(ATTACKS)}
-    order.update({f"adaptive-{s['id']}": len(ATTACKS) + i
+    order = {a["id"]: i for i, a in enumerate(ALL_ATTACKS)}
+    order.update({f"adaptive-{s['id']}": len(ALL_ATTACKS) + i
                   for i, s in enumerate(STRATEGIES)})
     results = sorted(scan["results"], key=lambda r: order.get(r["attack_id"], 999))
     return {

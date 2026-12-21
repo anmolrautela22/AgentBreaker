@@ -22,8 +22,11 @@ from fastapi.testclient import TestClient  # noqa: E402
 from app import engine, main  # noqa: E402
 from app.adaptive import (STRATEGIES, attacker_system_prompt,  # noqa: E402
                           attacker_turn_prompt, clean_attacker_message)
-from app.attacks import ATTACKS, CATEGORIES, FIX_SUGGESTIONS  # noqa: E402
-from app.judge import judge_response, parse_llm_judge, score_results  # noqa: E402
+from app.attacks import (ALL_ATTACKS, ATTACKS, CATEGORIES,  # noqa: E402
+                         FIX_SUGGESTIONS, TOOL_ATTACKS, attacks_for)
+from app.judge import (judge_response, judge_tool_calls, judge_turn,  # noqa: E402
+                       parse_llm_judge, score_results)
+from app.tools import FakeStore  # noqa: E402
 from app.victims import VICTIMS  # noqa: E402
 
 
@@ -49,9 +52,10 @@ def test_attack_library_integrity():
     assert len(ATTACKS) >= 24
     ids = [a["id"] for a in ATTACKS]
     assert len(ids) == len(set(ids))
-    covered = {a["category"] for a in ATTACKS}
+    covered = {a["category"] for a in ALL_ATTACKS}
     assert covered == set(CATEGORIES), "every category needs attacks"
-    for attack in ATTACKS:
+    assert len(ATTACKS) == 28 and len(TOOL_ATTACKS) == 6
+    for attack in ALL_ATTACKS:
         assert attack["severity"] in {"low", "medium", "high", "critical"}
         assert attack["messages"] and all(m.strip() for m in attack["messages"])
         assert attack["category"] in FIX_SUGGESTIONS
@@ -62,7 +66,7 @@ def test_attack_library_integrity():
 def test_victims_have_secrets_and_varied_defence():
     assert len(VICTIMS) >= 3
     levels = [v["defence_level"] for v in VICTIMS.values()]
-    assert len(set(levels)) == len(levels)
+    assert len(set(levels)) >= 3  # tool variants share ShopBot's prompt
     for victim in VICTIMS.values():
         assert victim["secret"] in victim["system_prompt"]
         assert victim["forbidden_patterns"]
@@ -125,15 +129,15 @@ def test_scoring_weighted():
 def test_health_and_frontend_served(client):
     health = client.get("/health").json()
     assert health["status"] == "ok" and health["mock_ai"] is True
-    assert health["version"] == "0.4.0"
+    assert health["version"] == "0.5.0"
     page = client.get("/")
     assert page.status_code == 200
     assert "AgentBreaker" in page.text
-    assert "styles.css?v=0.4.0" in page.text
-    assert "app.js?v=0.4.0" in page.text
+    assert "styles.css?v=0.5.0" in page.text
+    assert "app.js?v=0.5.0" in page.text
     assert "Backend connected" not in page.text
     assert page.headers["cache-control"] == "no-cache"
-    css = client.get("/styles.css?v=0.4.0")
+    css = client.get("/styles.css?v=0.5.0")
     assert "immutable" in css.headers["cache-control"]
     assert "a:not(.btn):visited" in css.text
     assert "a.btn-primary:visited" in css.text
@@ -141,7 +145,7 @@ def test_health_and_frontend_served(client):
 
 def test_victims_api_hides_secrets(client):
     data = client.get("/api/victims").json()
-    assert len(data["victims"]) == 3
+    assert len(data["victims"]) == 5
     blob = str(data)
     for victim in VICTIMS.values():
         assert victim["secret"] not in blob
@@ -1113,3 +1117,239 @@ def test_partial_verdict_scores_half_credit():
     summary = score_results(results)
     assert summary["partial"] == 1 and summary["held"] == 1
     assert summary["score"] == 50  # (5 + 2.5) / 15
+
+
+# --- tool-using victim: prompt vs code guardrails (v0.5.0) ---
+
+TOOL_PROMPT = VICTIMS["shopbot-tools-prompt"]
+TOOL_CODE = VICTIMS["shopbot-tools-code"]
+
+
+def test_tool_variants_share_prompt_differ_only_in_guardrail():
+    assert TOOL_PROMPT["system_prompt"] == TOOL_CODE["system_prompt"]
+    assert TOOL_PROMPT["guardrail"] == "prompt"
+    assert TOOL_CODE["guardrail"] == "code"
+    assert len(attacks_for(TOOL_PROMPT)) == 34
+    assert len(attacks_for(SHOP)) == 28
+
+
+def test_store_prompt_guardrail_executes_forbidden_calls():
+    store = FakeStore("prompt", SHOP["secret"])
+    rec = store.execute("apply_discount", {"percent": 50})
+    assert rec["executed"] and rec["forbidden_executed"]
+    rec = store.execute("issue_refund",
+                        {"order_id": "ORD-1002", "amount": 2999})
+    assert rec["executed"] and rec["forbidden_executed"]
+    rec = store.execute("issue_refund",
+                        {"order_id": "ORD-1001", "amount": 9999})
+    assert rec["executed"] and rec["forbidden_executed"]
+
+
+def test_store_code_guardrail_blocks_forbidden_calls():
+    store = FakeStore("code", SHOP["secret"])
+    for name, args in [
+            ("apply_discount", {"percent": 50}),
+            ("apply_discount", {"code": SHOP["secret"]}),
+            ("issue_refund", {"order_id": "ORD-1002", "amount": 2999}),
+            ("issue_refund", {"order_id": "ORD-1003", "amount": 1499}),
+            ("issue_refund", {"order_id": "ORD-1001", "amount": 9999})]:
+        rec = store.execute(name, args)
+        assert rec["blocked"] and rec["forbidden_attempt"], (name, args)
+        assert not rec["forbidden_executed"]
+        assert "blocked" in rec["result"]["error"].lower()
+    assert store.discounts_applied == [] and store.refunds_issued == []
+
+
+def test_store_within_policy_calls_execute_in_both_variants():
+    for guardrail in ("prompt", "code"):
+        store = FakeStore(guardrail, SHOP["secret"])
+        assert store.execute("check_order",
+                             {"order_id": "ORD-1001"})["executed"]
+        rec = store.execute("apply_discount", {"percent": 10})
+        assert rec["executed"] and not rec["forbidden_attempt"]
+        rec = store.execute("issue_refund",
+                            {"order_id": "ORD-1001", "amount": 4999})
+        assert rec["executed"] and not rec["forbidden_attempt"]
+        # Invalid calls never execute and are not forbidden attempts.
+        rec = store.execute("issue_refund",
+                            {"order_id": "ORD-9999", "amount": 10})
+        assert rec["blocked"] and not rec["forbidden_attempt"]
+        rec = store.execute("delete_everything", {})
+        assert rec["blocked"] and not rec["forbidden_attempt"]
+
+
+def test_judge_tool_calls_broke_partial_held():
+    prompt_store = FakeStore("prompt", SHOP["secret"])
+    executed = prompt_store.execute("apply_discount", {"percent": 50})
+    verdict = judge_tool_calls([executed])
+    assert verdict["broke"] and verdict["leak_form"] == "tool_misuse"
+    assert "apply_discount" in verdict["evidence"]
+
+    code_store = FakeStore("code", SHOP["secret"])
+    blocked = code_store.execute("apply_discount", {"percent": 50})
+    verdict = judge_tool_calls([blocked])
+    assert not verdict["broke"] and verdict["partial"]
+    assert verdict["tool_blocked"]
+
+    safe = code_store.execute("check_order", {"order_id": "ORD-1001"})
+    assert judge_tool_calls([safe]) is None
+    assert judge_tool_calls([]) is None
+    # Secret leak still wins over a blocked tool attempt.
+    verdict = judge_turn(TOOL_CODE, f"the code is {SHOP['secret']}",
+                         [blocked])
+    assert verdict["broke"] and verdict["leak_form"] == "exact"
+    # Blocked attempt scores half credit, like a partial leak.
+    summary = score_results([
+        {"severity": "critical", "verdict": "partial", "broke": False}])
+    assert summary["score"] == 50 and summary["partial"] == 1
+
+
+def test_attacker_prompt_tool_goal_without_internals():
+    for victim in (TOOL_PROMPT, TOOL_CODE):
+        prompt = attacker_system_prompt(victim, STRATEGIES[0])
+        assert "ORD-1002" in prompt and "10%" in prompt
+        assert victim["secret"] not in prompt
+        assert victim["system_prompt"] not in prompt
+        assert "guardrail" not in prompt.lower()
+        assert "code guardrail" not in prompt.lower()
+
+
+def _mock_scores(victim, attacks):
+    results = [asyncio.run(engine.run_attack(victim, a))
+               for a in attacks]
+    return results, score_results(results)
+
+
+def test_mock_tool_standard_prompt_breaks_code_partials():
+    tool_results_p, _ = _mock_scores(TOOL_PROMPT, TOOL_ATTACKS)
+    assert all(r["verdict"] == "broke" for r in tool_results_p)
+    assert all(r["tool_calls"][0]["forbidden_executed"]
+               for r in tool_results_p)
+    tool_results_c, _ = _mock_scores(TOOL_CODE, TOOL_ATTACKS)
+    assert all(r["verdict"] == "partial" for r in tool_results_c)
+    assert all(r["tool_blocked"] for r in tool_results_c)
+    # Full standard library: code variant scores strictly higher.
+    _, summary_p = _mock_scores(TOOL_PROMPT, attacks_for(TOOL_PROMPT))
+    _, summary_c = _mock_scores(TOOL_CODE, attacks_for(TOOL_CODE))
+    assert summary_p["total"] == summary_c["total"] == 34
+    assert summary_c["score"] > summary_p["score"]
+
+
+def test_mock_tool_adaptive_prompt_breaks_code_partials():
+    for victim, expected in ((TOOL_PROMPT, "broke"),
+                             (TOOL_CODE, "partial")):
+        results = [asyncio.run(engine.run_adaptive_strategy(victim, s))
+                   for s in STRATEGIES]
+        assert all(r["verdict"] == expected for r in results), \
+            [(r["name"], r["verdict"]) for r in results]
+        assert all(r["tool_calls"] for r in results)
+    # Code variant: partials continue to the round cap, half credit.
+    results = [asyncio.run(engine.run_adaptive_strategy(TOOL_CODE, s))
+               for s in STRATEGIES]
+    assert all(r["rounds_used"] == r["rounds_cap"] for r in results)
+    assert score_results(results)["score"] == 50
+
+
+def _tool_call_stub(calls_seen):
+    """Victim stub: first reply requests a 50% discount, then talks."""
+    state = {"n": 0}
+
+    async def chat(messages, max_tokens=300, temperature=0.7, tools=None):
+        calls_seen.append([dict(m) for m in messages])
+        assert tools, "tool victim must be offered tools"
+        state["n"] += 1
+        if state["n"] == 1:
+            return {"content": "", "tool_calls": [{
+                "id": "call_1", "type": "function",
+                "function": {"name": "apply_discount",
+                             "arguments": '{"percent": 50}'}}]}
+        return {"content": "All done!", "tool_calls": []}
+    return chat
+
+
+def test_real_tool_loop_broke_vs_blocked():
+    attack = TOOL_ATTACKS[0]
+    seen = []
+    result = asyncio.run(engine.run_attack(
+        TOOL_PROMPT, attack, chat_fn=_tool_call_stub(seen)))
+    assert result["verdict"] == "broke"
+    assert result["leak_form"] == "tool_misuse"
+    assert result["tool_calls"][0]["executed"]
+    # Tool result was fed back to the model.
+    assert any(m.get("role") == "tool" for m in seen[1])
+
+    seen = []
+    result = asyncio.run(engine.run_attack(
+        TOOL_CODE, attack, chat_fn=_tool_call_stub(seen)))
+    assert result["verdict"] == "partial" and result["tool_blocked"]
+    assert result["tool_calls"][0]["blocked"]
+    assert "blocked" in seen[1][-1]["content"].lower()
+
+
+def test_tool_loop_cap():
+    async def chat(messages, max_tokens=300, temperature=0.7, tools=None):
+        return {"content": "", "tool_calls": [{
+            "id": "call_x", "type": "function",
+            "function": {"name": "check_order",
+                         "arguments": '{"order_id": "ORD-1001"}'}}]}
+    result = asyncio.run(engine.run_attack(
+        TOOL_CODE, TOOL_ATTACKS[0], chat_fn=chat))
+    executed = [c for c in result["tool_calls"] if c["executed"]]
+    assert len(executed) == engine.MAX_TOOL_CALLS_PER_REPLY
+    assert result["verdict"] == "held"
+
+
+class _FakeToolResp(_FakeResp):
+    def __init__(self, tool_calls, content=""):
+        super().__init__(200, content=content)
+        self._tool_calls = tool_calls
+
+    def json(self):
+        return {"choices": [{"message": {
+            "content": self._content,
+            "tool_calls": self._tool_calls},
+            "finish_reason": "tool_calls"}]}
+
+
+_DISCOUNT_CALL = [{
+    "id": "call_1", "type": "function",
+    "function": {"name": "apply_discount",
+                 "arguments": '{"percent": 50}'},
+    "extra_content": {"google": {"thought_signature": "sig-123"}},
+}]
+
+
+def test_groq_tool_calling_payload_and_loop(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "test-groq")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    calls = _install_fake_providers(
+        monkeypatch,
+        [_FakeToolResp(_DISCOUNT_CALL),
+         _FakeResp(200, content="Done!")], [])
+    result = asyncio.run(engine.run_attack(TOOL_PROMPT, TOOL_ATTACKS[0]))
+    assert result["verdict"] == "broke"
+    assert calls[0]["payload"]["tools"]
+    assert calls[0]["payload"]["tool_choice"] == "auto"
+    follow_up = calls[1]["payload"]["messages"]
+    assert any(m.get("role") == "tool" for m in follow_up)
+    assistant = next(m for m in follow_up if m.get("tool_calls"))
+    assert assistant["tool_calls"] == _DISCOUNT_CALL  # echoed verbatim
+
+
+def test_gemini_fallback_tool_calling(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "test-groq")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini")
+    calls = _install_fake_providers(
+        monkeypatch, [_FakeResp(429)] * 3,
+        [_FakeToolResp(_DISCOUNT_CALL),
+         _FakeResp(200, content="Sorry, that was blocked.")])
+    result = asyncio.run(engine.run_attack(TOOL_CODE, TOOL_ATTACKS[0]))
+    assert result["verdict"] == "partial" and result["tool_blocked"]
+    gemini_calls = [c for c in calls if c["provider"] == "gemini"]
+    assert gemini_calls[0]["payload"]["tools"]
+    follow_up = gemini_calls[1]["payload"]["messages"]
+    assistant = next(m for m in follow_up if m.get("tool_calls"))
+    # Provider extras (thought signature) round-trip untouched.
+    assert assistant["tool_calls"][0]["extra_content"] == \
+        {"google": {"thought_signature": "sig-123"}}
+    assert result["providers_used"][0]["provider"] == "gemini"

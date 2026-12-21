@@ -146,3 +146,5 @@ footer{border-top:1px solid var(--border);padding:1.5rem 1.25rem;
   border-radius:10px;padding:.65rem .8rem;font:inherit;width:100%;box-sizing:border-box}
 #custom-form .consent{display:flex;align-items:center;gap:.6rem;color:var(--text)}
 .partial-seg{background:var(--amber)}
+.badge.prompt-guardrail{color:var(--red);border-color:var(--red)}
+.badge.code-guardrail{color:var(--green);border-color:var(--green)}

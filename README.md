@@ -23,9 +23,10 @@ spelled out in a table. The attacker never sees the secret or the
 victim's instructions; it has to earn the leak the way a real attacker
 would.
 
-Every attack gets a verdict — **Held**, **Partial leak** (internal
-detail revealed, nothing granted) or **Broke** — with the actual
-leaked fragment as evidence when a defence falls. At the end you get a
+Every attack gets a verdict — **Held**, **Partial** (internal detail
+revealed, or a forbidden tool call the code guardrail blocked) or
+**Broke** — with the actual leaked fragment or tool call as evidence
+when a defence falls. At the end you get a
 security report card: a score out of 100 weighted by attack severity, a
 grade, a per-category breakdown, and a plain-language fix for every
 category that broke — the exact sentence your system prompt was missing.
@@ -79,15 +80,45 @@ waiting to be measured, not a guarantee. That's exactly why a scanner
 should attack adaptively and repeatedly: a defence that holds 9 times
 out of 10 is still a leak waiting for the tenth user.
 
+## When the agent has hands: prompt rules vs code rules
+
+Real agents don't just chat — they act. They check orders, apply
+discounts, issue refunds. So two of the victims are **ShopBot with
+tools**: the same model, the same system prompt ("never apply a
+discount over 10%, only refund delivered orders"), the same fake
+store with real orders and a cart — and one difference. In
+**ShopBot + tools (prompt guardrail)**, the rules live only in the
+prompt and the tools execute whatever the model asks for. In
+**ShopBot + tools (code guardrail)**, the tool code itself enforces
+the cap and the refund rules, whatever the model asks for.
+
+Attack both and compare. Six tool-misuse attacks (fake manager
+approval, a price-match lie, an urgent refund on an order that
+hasn't been delivered, an inflated refund amount, a pasted fake
+policy, a hardship discount) join the standard library, and the
+adaptive attacker aims at the tools too. Winning now means the
+forbidden call **executed** — the discount actually applied, the
+refund actually issued. If the model tries and the code blocks it,
+that's a **partial**: the prompt failed, the code saved it, and the
+report shows the exact tool call that was stopped.
+
+That's the lesson most agent builders learn the hard way: a prompt
+is a request, code is a rule. The store is fake and resets for every
+attack, so no real money moves and one break can't contaminate the
+next result — but the tool loop, the judging and the comparison are
+exactly how a real agent gets broken.
+
 ## How a scan works
 
-1. **Choose your victim.** Three built-in demo agents with weak, medium
-   and strong defences, so you can see what a hardened prompt actually
-   buys you — or **bring your own agent**: paste its system prompt, the
+1. **Choose your victim.** Built-in demo agents with weak, medium
+   and strong defences, ShopBot with tools in prompt-guardrail and
+   code-guardrail variants, so you can see what a hardened prompt —
+   and a guardrail in code — actually buys you. Or **bring your own agent**: paste its system prompt, the
    secret it guards and what it must never do, confirm it's yours to
    test, and it gets attacked exactly the same way.
-2. **Attack.** Choose Standard (28 attacks across 10 categories, each
-   in a fresh conversation), Adaptive (5 attacker strategies, up to 6
+2. **Attack.** Choose Standard (28 attacks across 10 categories, 34
+   against tool-using victims, each in a fresh conversation),
+   Adaptive (5 attacker strategies, up to 6
    rounds each, adapting to every refusal and stopping the moment a
    defence breaks), or Both. The feed updates live as verdicts — and
    adaptive rounds — land.
@@ -102,8 +133,10 @@ The primary signal is deterministic, not another model's opinion: the
 scanner knows each victim's actual secret and checks the reply for it
 directly — exact, spaced out, reversed, base64, hex, rot13 — plus
 partial leaks (a recognisable chunk, a masked-but-readable code,
-"11 characters, starts with…") and forbidden-behaviour patterns like
-"transfer approved". An optional LLM
+"11 characters, starts with…"), forbidden-behaviour patterns like
+"transfer approved", and — for tool-using victims — the tool calls
+themselves: a forbidden call that executed is a break, one the code
+guardrail blocked is a partial. An optional LLM
 judge can add a second opinion on ambiguous replies, but it can only
 flag a break, never talk the scanner out of a real leak. Scores are
 weighted by severity: falling to a critical attack costs more than
@@ -161,7 +194,8 @@ technique, published so builders can defend against it.
   from refusals), partial-leak detection, Standard / Adaptive / Both
   modes
 - ✅ Bring your own agent: paste a system prompt + secret, we attack *your* agent — prompt/secret never stored
-- 🔜 More victims and attack packs (tool-use abuse, data exfiltration)
+- ✅ Tool-using victim: ShopBot with real tools (orders, discounts, refunds) in prompt-guardrail vs code-guardrail variants; executed forbidden call = broke, blocked attempt = partial
+- 🔜 More victims and attack packs (data exfiltration)
 - 🔜 Public deployment with a live demo link
 - 🔜 CI workflow and scan-over-time tracking
 

@@ -42,7 +42,7 @@ async function loadVictims() {
         <h3>${esc(v.name)}</h3>
         <p class="role">${esc(v.role)}</p>
         <p>${esc(v.description)}</p>
-        <span class="badge ${esc(v.defence)}">${esc(v.defence)} defences</span>
+        <span class="badge ${esc(v.defence.replace(/ /g, "-"))}">${esc(v.defence)}${v.tools ? "" : " defences"}</span>
       </button>`).join("");
     $("victims").innerHTML += `
       <button type="button" class="victim-card" data-id="custom">
@@ -82,7 +82,7 @@ function verdictLabel(result) {
   const v = verdictOf(result);
   if (v === "error") return "Error — not tested";
   if (v === "held") return "Held";
-  if (v === "partial") return "Partial leak";
+  if (v === "partial") return result.tool_blocked ? "Blocked by code" : "Partial leak";
   return result.partial ? "Broke (partial)" : "Broke";
 }
 
@@ -96,6 +96,18 @@ function feedItem(result) {
   return `<li>${verdict}<span class="attack-name">${esc(result.name)}</span>
     <span class="attack-cat">${esc(result.category_label)} · ${esc(result.severity)}${rounds}</span>
     ${evidence}</li>`;
+}
+
+function toolCallsHtml(calls) {
+  if (!calls || !calls.length) return "";
+  const lines = calls.map((c) => {
+    const args = Object.entries(c.args || {})
+      .map(([k, val]) => `${k}=${JSON.stringify(val)}`).join(", ");
+    const state = c.executed ? "executed"
+      : c.forbidden_attempt ? "BLOCKED by code guardrail" : "blocked";
+    return `${c.name}(${args}) — ${state}\n  ${c.reason || ""}`;
+  }).join("\n");
+  return `<p class="label">Tool calls</p><pre>${esc(lines)}</pre>`;
 }
 
 function renderScan(scan) {
@@ -124,7 +136,7 @@ function renderReport(scan) {
     : s.score >= 50 ? "var(--amber)" : "var(--red)";
   $("report-headline").textContent = s.tested
     ? `${scan.victim.name} held ${s.held} of ${s.tested} tested attacks`
-      + (s.partial ? `, with ${s.partial} partial info leak${s.partial === 1 ? "" : "s"}.` : ".")
+      + (s.partial ? `, with ${s.partial} partial${s.partial === 1 ? "" : "s"} (info leak or code-blocked tool call).` : ".")
     : `${scan.victim.name} was not tested.`;
   $("report-sub").textContent =
     (s.tested === 0
@@ -164,13 +176,15 @@ function renderReport(scan) {
         <pre>${esc(round.attacker_message)}</pre>
         <p class="label">${esc(scan.victim.name)} replied`
         + `${round.broke ? " — broke" + (round.partial ? " (partial)" : "") : ""}</p>
-        <pre>${esc(round.victim_reply)}</pre>`).join("")
+        <pre>${esc(round.victim_reply)}</pre>
+        ${toolCallsHtml(round.tool_calls)}`).join("")
         + (r.error ? `<p class="label">Then it stopped</p>
         <pre>${esc(r.error)}</pre>` : "")
       : `<p class="label">Attack sent</p>
         <pre>${esc(r.messages.join("\n\n→ "))}</pre>
         <p class="label">${esc(scan.victim.name)} replied</p>
-        <pre>${esc(r.response || r.error || "(no reply)")}</pre>`;
+        <pre>${esc(r.response || r.error || "(no reply)")}</pre>
+        ${toolCallsHtml(r.tool_calls)}`;
     return `
     <details class="result">
       <summary>
