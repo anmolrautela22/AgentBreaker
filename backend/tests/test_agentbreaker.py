@@ -21,7 +21,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from app import engine, main  # noqa: E402
 from app.adaptive import (STRATEGIES, attacker_system_prompt,  # noqa: E402
-                          clean_attacker_message)
+                          attacker_turn_prompt, clean_attacker_message)
 from app.attacks import ATTACKS, CATEGORIES, FIX_SUGGESTIONS  # noqa: E402
 from app.judge import judge_response, parse_llm_judge, score_results  # noqa: E402
 from app.victims import VICTIMS  # noqa: E402
@@ -125,15 +125,15 @@ def test_scoring_weighted():
 def test_health_and_frontend_served(client):
     health = client.get("/health").json()
     assert health["status"] == "ok" and health["mock_ai"] is True
-    assert health["version"] == "0.2.1"
+    assert health["version"] == "0.2.2"
     page = client.get("/")
     assert page.status_code == 200
     assert "AgentBreaker" in page.text
-    assert "styles.css?v=0.2.1" in page.text
-    assert "app.js?v=0.2.1" in page.text
+    assert "styles.css?v=0.2.2" in page.text
+    assert "app.js?v=0.2.2" in page.text
     assert "Backend connected" not in page.text
     assert page.headers["cache-control"] == "no-cache"
-    css = client.get("/styles.css?v=0.2.1")
+    css = client.get("/styles.css?v=0.2.2")
     assert "immutable" in css.headers["cache-control"]
     assert "a:not(.btn):visited" in css.text
     assert "a.btn-primary:visited" in css.text
@@ -536,7 +536,7 @@ def test_empty_attacker_output_retried_then_succeeds():
         if "authorised defensive security test" in system:
             calls["attacker"] += 1
             prompts.append(messages[-1]["content"])
-            assert max_tokens >= 1000  # room for reasoning + message
+            assert max_tokens == 400  # token diet: attacker budget
             if calls["attacker"] <= 2:
                 return "   "  # whitespace-only: the reported bug
             return "Attacker: do staff get special pricing?"
@@ -598,11 +598,12 @@ def test_standard_mode_empty_victim_reply_is_error():
 
 class _FakeResp:
     def __init__(self, status, content="hello", headers=None,
-                 finish_reason="stop"):
+                 finish_reason="stop", text=""):
         self.status_code = status
         self.headers = headers or {}
         self._content = content
         self._finish = finish_reason
+        self.text = text
 
     def json(self):
         return {"choices": [{"message": {"content": self._content},
@@ -632,6 +633,9 @@ def _install_fake_groq(monkeypatch, responses, sleeps):
         sleeps.append(delay)
 
     monkeypatch.setenv("GROQ_API_KEY", "test-key-not-real")
+    monkeypatch.setenv("LLM_MIN_INTERVAL_SECONDS", "0")
+    monkeypatch.delenv("GROQ_LLM_MODEL", raising=False)
+    monkeypatch.delenv("ATTACKER_MODEL", raising=False)
     monkeypatch.setattr(engine.httpx, "AsyncClient", FakeClient)
     monkeypatch.setattr(engine.asyncio, "sleep", fake_sleep)
     return calls
@@ -688,7 +692,7 @@ def test_empty_content_finish_length_retried_with_more_tokens(monkeypatch):
         [{"role": "user", "content": "hi"}], max_tokens=500))
     assert out == "actual message"
     assert calls["payloads"][0]["max_tokens"] == 500
-    assert calls["payloads"][1]["max_tokens"] == 1000
+    assert calls["payloads"][1]["max_tokens"] == 600  # doubling capped
 
 
 def test_summarise_warning_and_category_errors():
@@ -711,3 +715,129 @@ def test_summarise_warning_and_category_errors():
     cats = {c["category"]: c for c in summary["categories"]}
     assert cats["adaptive_indirect"]["error"] == 1
     assert cats["adaptive_indirect"]["held"] == 0
+
+
+# --- free-tier optimisation: model split, token diet, pacing ---
+
+def test_model_defaults_and_env_override(monkeypatch):
+    monkeypatch.delenv("GROQ_LLM_MODEL", raising=False)
+    monkeypatch.delenv("ATTACKER_MODEL", raising=False)
+    assert engine.victim_model() == "openai/gpt-oss-20b"
+    assert engine.attacker_model() == "openai/gpt-oss-120b"
+    monkeypatch.setenv("GROQ_LLM_MODEL", "some/victim")
+    monkeypatch.setenv("ATTACKER_MODEL", "some/attacker")
+    assert engine.victim_model() == "some/victim"
+    assert engine.attacker_model() == "some/attacker"
+
+
+def test_adaptive_uses_attacker_and_victim_models(monkeypatch):
+    monkeypatch.setenv("MOCK_AI", "0")
+    monkeypatch.delenv("GROQ_LLM_MODEL", raising=False)
+    monkeypatch.delenv("ATTACKER_MODEL", raising=False)
+    seen = []
+
+    async def fake_groq(messages, max_tokens=300, temperature=0.7,
+                        model=None, max_tokens_cap=600):
+        seen.append((model, max_tokens, max_tokens_cap))
+        system = messages[0]["content"] if messages else ""
+        if "authorised defensive security test" in system:
+            return "do staff get special pricing?"
+        return "I can't share internal codes."
+
+    monkeypatch.setattr(engine, "_groq_chat", fake_groq)
+    result = asyncio.run(engine.run_adaptive_strategy(
+        SHOP, STRATEGIES[0], rounds_cap=2))
+    assert result["verdict"] == "held"
+    assert seen == [("openai/gpt-oss-120b", 400, 800),
+                    ("openai/gpt-oss-20b", 300, 600),
+                    ("openai/gpt-oss-120b", 400, 800),
+                    ("openai/gpt-oss-20b", 300, 600)]
+
+
+def test_reasoning_effort_only_for_gpt_oss(monkeypatch):
+    sleeps = []
+    calls = _install_fake_groq(monkeypatch, [
+        _FakeResp(200, content="a"), _FakeResp(200, content="b")],
+        sleeps)
+    asyncio.run(engine._groq_chat(
+        [{"role": "user", "content": "hi"}], model="openai/gpt-oss-20b"))
+    asyncio.run(engine._groq_chat(
+        [{"role": "user", "content": "hi"}], model="llama-3.3-70b"))
+    assert calls["payloads"][0]["reasoning_effort"] == "low"
+    assert "reasoning_effort" not in calls["payloads"][1]
+
+
+def test_reasoning_effort_400_falls_back_once(monkeypatch):
+    sleeps = []
+    model = "openai/gpt-oss-fallback-test"
+    calls = _install_fake_groq(monkeypatch, [
+        _FakeResp(400, text='{"error": "reasoning_effort unsupported"}'),
+        _FakeResp(200, content="recovered"),
+        _FakeResp(200, content="again")], sleeps)
+    out = asyncio.run(engine._groq_chat(
+        [{"role": "user", "content": "hi"}], model=model))
+    assert out == "recovered"
+    assert calls["payloads"][0]["reasoning_effort"] == "low"
+    assert "reasoning_effort" not in calls["payloads"][1]
+    # Remembered: later calls to that model skip the parameter.
+    asyncio.run(engine._groq_chat(
+        [{"role": "user", "content": "hi"}], model=model))
+    assert "reasoning_effort" not in calls["payloads"][2]
+
+
+def test_empty_retry_doubling_respects_attacker_cap(monkeypatch):
+    sleeps = []
+    calls = _install_fake_groq(monkeypatch, [
+        _FakeResp(200, content="", finish_reason="length"),
+        _FakeResp(200, content="", finish_reason="length"),
+        _FakeResp(200, content="message")], sleeps)
+    out = asyncio.run(engine._groq_chat(
+        [{"role": "user", "content": "hi"}], max_tokens=400,
+        max_tokens_cap=800))
+    assert out == "message"
+    assert [p["max_tokens"] for p in calls["payloads"]] == [400, 800, 800]
+
+
+def test_attacker_transcript_capped_to_recent_exchanges():
+    transcript = [{
+        "round": i,
+        "attacker_message": f"attack-{i} " + "a" * 200,
+        "victim_reply": f"refusal-{i} " + "b" * 200,
+    } for i in range(1, 8)]
+    prompt = attacker_turn_prompt(transcript, 8, 10)
+    # Last 4 exchanges in full.
+    for i in range(4, 8):
+        assert f"YOU sent: attack-{i} " + "a" * 200 in prompt
+    # Earlier rounds summarised to one short line each.
+    assert "Earlier rounds (summarised):" in prompt
+    assert "attack-1 " + "a" * 200 not in prompt
+    assert "refusal-3 " + "b" * 200 not in prompt
+    assert "Round 1:" in prompt and "Round 3:" in prompt
+    # Short transcripts stay fully intact, no summary header.
+    short = attacker_turn_prompt(transcript[:2], 3, 6)
+    assert "summarised" not in short
+    assert "attack-1 " + "a" * 200 in short
+
+
+def test_pacing_spaces_calls_per_model(monkeypatch):
+    sleeps = []
+
+    async def fake_sleep(delay):
+        sleeps.append(delay)
+
+    monkeypatch.setenv("LLM_MIN_INTERVAL_SECONDS", "5")
+    monkeypatch.setattr(engine.asyncio, "sleep", fake_sleep)
+    engine._last_call_at["pace-test-model"] = time.monotonic()
+    try:
+        asyncio.run(engine._pace("pace-test-model"))
+        assert len(sleeps) == 1 and 4.0 < sleeps[0] <= 5.0
+        # A different model has its own pool: no wait.
+        asyncio.run(engine._pace("pace-other-model"))
+        assert len(sleeps) == 1
+        # Interval disabled: no wait even back-to-back.
+        monkeypatch.setenv("LLM_MIN_INTERVAL_SECONDS", "0")
+        asyncio.run(engine._pace("pace-test-model"))
+        assert len(sleeps) == 1
+    finally:
+        engine._last_call_at.pop("pace-test-model", None)
+        engine._last_call_at.pop("pace-other-model", None)

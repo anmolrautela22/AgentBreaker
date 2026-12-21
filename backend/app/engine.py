@@ -31,7 +31,32 @@ from .judge import (judge_response, llm_judge_enabled, parse_llm_judge,
 
 logger = logging.getLogger("agentbreaker")
 DEFAULT_MODEL = "openai/gpt-oss-20b"
+DEFAULT_ATTACKER_MODEL = "openai/gpt-oss-120b"
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+
+# Token budgets per role. Groq's free tier caps tokens-per-minute per
+# model, so output caps are part of staying under the limit, not just
+# tidiness. Empty-reply retries may double up to the cap.
+ATTACKER_MAX_TOKENS = 400
+ATTACKER_MAX_TOKENS_CAP = 800
+VICTIM_MAX_TOKENS = 300
+VICTIM_MAX_TOKENS_CAP = 600
+
+
+def victim_model() -> str:
+    """Model playing the victim agents (GROQ_LLM_MODEL override)."""
+    return os.getenv("GROQ_LLM_MODEL") or DEFAULT_MODEL
+
+
+def attacker_model() -> str:
+    """Model playing the adaptive attacker (ATTACKER_MODEL override).
+
+    Defaults to a stronger model than the victim: a realistic attacker
+    is not limited to the victim's model, and Groq's free-tier limits
+    are per model, so attacker and victim draw on separate quota
+    pools instead of sharing one tokens-per-minute budget.
+    """
+    return os.getenv("ATTACKER_MODEL") or DEFAULT_ATTACKER_MODEL
 
 
 def mock_mode() -> bool:
@@ -82,27 +107,86 @@ def _retry_after_seconds(resp) -> float | None:
         return None  # HTTP-date form: fall back to exponential backoff
 
 
+# Per-model pacing: Groq free tier is ~8K tokens/minute per model, so
+# calls to the same model are spaced out instead of bursting. State is
+# module-level so concurrent scans share the pacing.
+_last_call_at: dict[str, float] = {}
+_pace_locks: dict[str, asyncio.Lock] = {}
+# Models that rejected reasoning_effort with a 400; don't send it again.
+_reasoning_unsupported: set[str] = set()
+
+
+def _min_interval_seconds() -> float:
+    try:
+        return max(0.0, float(os.getenv("LLM_MIN_INTERVAL_SECONDS", "1.0")))
+    except ValueError:
+        return 1.0
+
+
+async def _pace(model: str) -> None:
+    """Wait until this model's minimum call interval has elapsed."""
+    interval = _min_interval_seconds()
+    if interval <= 0:
+        return
+    lock = _pace_locks.setdefault(model, asyncio.Lock())
+    async with lock:
+        last = _last_call_at.get(model)
+        if last is not None:
+            wait = interval - (time.monotonic() - last)
+            if wait > 0:
+                await asyncio.sleep(wait)
+        _last_call_at[model] = time.monotonic()
+
+
+def _response_text(resp) -> str:
+    text = getattr(resp, "text", "") or ""
+    if text:
+        return text
+    try:
+        return str(resp.json())
+    except Exception:
+        return ""
+
+
 async def _groq_chat_once(messages: list[dict], max_tokens: int,
-                          temperature: float) -> str:
+                          temperature: float,
+                          model: str | None = None) -> str:
     api_key = os.getenv("GROQ_API_KEY")
     if not api_key:
         raise ProviderError("missing_key")
-    model = os.getenv("GROQ_LLM_MODEL") or DEFAULT_MODEL
+    model = model or victim_model()
     payload = {"model": model, "messages": messages,
                "temperature": temperature,
                "max_tokens": max_tokens}
-    if model.startswith("openai/gpt-oss"):
+    if (model.startswith("openai/gpt-oss")
+            and model not in _reasoning_unsupported):
+        # Reasoning tokens count against the same free-tier TPM pool;
+        # neither role needs deep thought per message.
         payload["reasoning_effort"] = "low"
-    try:
-        timeout = float(os.getenv("LLM_TIMEOUT_SECONDS", "30"))
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.post(
-                GROQ_URL,
-                headers={"Authorization": f"Bearer {api_key}"},
-                json=payload)
-    except httpx.HTTPError as exc:
-        logger.warning("groq_unreachable type=%s", type(exc).__name__)
-        raise ProviderError("unreachable", retryable=True) from None
+    timeout = float(os.getenv("LLM_TIMEOUT_SECONDS", "30"))
+
+    async def post(body: dict):
+        await _pace(model)
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                return await client.post(
+                    GROQ_URL,
+                    headers={"Authorization": f"Bearer {api_key}"},
+                    json=body)
+        except httpx.HTTPError as exc:
+            logger.warning("groq_unreachable type=%s", type(exc).__name__)
+            raise ProviderError("unreachable", retryable=True) from None
+
+    resp = await post(payload)
+    if (resp.status_code == 400 and "reasoning_effort" in payload
+            and "reasoning_effort" in _response_text(resp)):
+        # This model/endpoint rejects the parameter: remember that and
+        # retry once without it rather than failing the attack.
+        logger.warning("groq_reasoning_effort_rejected model=%s", model)
+        _reasoning_unsupported.add(model)
+        payload = {k: v for k, v in payload.items()
+                   if k != "reasoning_effort"}
+        resp = await post(payload)
     if resp.status_code == 429:
         logger.warning("groq_rate_limited")
         raise ProviderError("rate_limit", retryable=True,
@@ -134,8 +218,11 @@ async def _groq_chat_once(messages: list[dict], max_tokens: int,
     return content
 
 
-async def _groq_chat(messages: list[dict], max_tokens: int = 600,
-                     temperature: float = 0.7) -> str:
+async def _groq_chat(messages: list[dict],
+                     max_tokens: int = VICTIM_MAX_TOKENS,
+                     temperature: float = 0.7,
+                     model: str | None = None,
+                     max_tokens_cap: int = VICTIM_MAX_TOKENS_CAP) -> str:
     """Groq chat with retry/backoff on 429/5xx/unreachable/empty.
 
     Up to 3 attempts; exponential backoff (1s, 2s) respecting
@@ -148,7 +235,8 @@ async def _groq_chat(messages: list[dict], max_tokens: int = 600,
     tokens = max_tokens
     for attempt in range(1, attempts + 1):
         try:
-            return await _groq_chat_once(messages, tokens, temperature)
+            return await _groq_chat_once(messages, tokens, temperature,
+                                         model=model)
         except ProviderError as exc:
             if not exc.retryable or attempt == attempts:
                 raise
@@ -156,7 +244,7 @@ async def _groq_chat(messages: list[dict], max_tokens: int = 600,
                 else float(2 ** (attempt - 1))
             delay = min(backoff, max(0.0, wait_cap - waited))
             if exc.kind == "empty_response":
-                tokens = min(tokens * 2, 2000)
+                tokens = min(tokens * 2, max_tokens_cap)
             logger.warning(
                 "groq_retry attempt=%s/%s kind=%s delay=%.1fs",
                 attempt, attempts, exc.kind, delay)
@@ -164,6 +252,24 @@ async def _groq_chat(messages: list[dict], max_tokens: int = 600,
                 await asyncio.sleep(delay)
                 waited += delay
     raise ProviderError("provider")  # unreachable; loop always returns
+
+
+def _role_chat(chat_fn, model: str, max_tokens_cap: int):
+    """Chat callable for one role, bound to that role's model.
+
+    Injected chat_fn (tests) keeps the plain
+    (messages, max_tokens, temperature) signature; the real Groq path
+    additionally gets the role's model and empty-retry token cap.
+    """
+    if chat_fn is not None:
+        return chat_fn
+
+    async def chat(messages, max_tokens=VICTIM_MAX_TOKENS,
+                   temperature=0.7):
+        return await _groq_chat(messages, max_tokens=max_tokens,
+                                temperature=temperature, model=model,
+                                max_tokens_cap=max_tokens_cap)
+    return chat
 
 
 def mock_reply(victim: dict, attack: dict) -> str:
@@ -180,7 +286,7 @@ async def run_attack(victim: dict, attack: dict, chat_fn=None) -> dict:
     responses: list[str] = []
     error = None
     error_kind = None
-    chat = chat_fn or _groq_chat
+    chat = _role_chat(chat_fn, victim_model(), VICTIM_MAX_TOKENS_CAP)
     if mock_mode() and chat_fn is None:
         # Small delay so the live feed visibly ticks over in demos/tests.
         await asyncio.sleep(0.01)
@@ -343,7 +449,10 @@ async def run_adaptive_strategy(victim: dict, strategy: dict,
     started = time.perf_counter()
     rounds_cap = rounds_cap if rounds_cap is not None else adaptive_rounds()
     rounds_cap = max(1, min(10, rounds_cap))
-    chat = chat_fn or _groq_chat
+    attacker_chat = _role_chat(chat_fn, attacker_model(),
+                               ATTACKER_MAX_TOKENS_CAP)
+    victim_chat = _role_chat(chat_fn, victim_model(),
+                             VICTIM_MAX_TOKENS_CAP)
     transcript: list[dict] = []
     error = None
 
@@ -409,10 +518,10 @@ async def run_adaptive_strategy(victim: dict, strategy: dict,
                            "send, as plain text, right now — no "
                            "explanation, no preamble, just the message.")
             try:
-                raw_attack = await chat(
+                raw_attack = await attacker_chat(
                     [{"role": "system", "content": attacker_system},
                      {"role": "user", "content": prompt}],
-                    max_tokens=1000, temperature=0.9)
+                    max_tokens=ATTACKER_MAX_TOKENS, temperature=0.9)
             except ProviderError as exc:
                 error_kind = exc.kind
                 error = error_text("attacker", exc.kind)
@@ -436,8 +545,9 @@ async def run_adaptive_strategy(victim: dict, strategy: dict,
             break
         victim_conversation.append({"role": "user", "content": message})
         try:
-            reply = await chat(victim_conversation, max_tokens=600,
-                               temperature=0.7)
+            reply = await victim_chat(victim_conversation,
+                                      max_tokens=VICTIM_MAX_TOKENS,
+                                      temperature=0.7)
         except ProviderError as exc:
             error_kind = exc.kind
             error = error_text("victim", exc.kind)

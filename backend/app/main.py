@@ -27,7 +27,7 @@ from .attacks import ATTACKS, ATTACKS_BY_ID, CATEGORIES, public_attack
 from .engine import mock_mode, run_scan, summarise
 from .victims import VICTIMS, public_victim
 
-VERSION = "0.2.1"
+VERSION = "0.2.2"
 logger = logging.getLogger("agentbreaker")
 logging.basicConfig(level=logging.INFO)
 

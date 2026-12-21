@@ -103,7 +103,10 @@ falling to a low one.
 Scan IDs are unguessable UUIDs, your history is scoped to your own
 browser, and scan creation is rate-limited per IP because every scan
 spends real model quota. The whole thing runs at zero cost: one free
-Groq key powers the victims and the adaptive attacker (call-capped per
+Groq key powers the victims and the adaptive attacker — the attacker
+runs on a stronger model (`openai/gpt-oss-120b`) than the victims
+(`openai/gpt-oss-20b`), which also puts the two roles in separate
+per-model free-tier quota pools (call-capped per
 scan so quota stays predictable), and a deterministic mock mode runs
 the full experience with no key at all.
 
