@@ -1,0 +1,202 @@
+"use strict";
+/* AgentBreaker frontend: victim picker, live attack feed (polling),
+   security report, per-visitor history. Vanilla JS, no dependencies. */
+
+const API_BASE = location.port === "5173" ? "http://localhost:8000" : "";
+
+function visitorId() {
+  let id = localStorage.getItem("agentbreaker-visitor");
+  if (!id) {
+    id = (crypto.randomUUID ? crypto.randomUUID()
+      : "v-" + Date.now() + "-" + Math.random().toString(16).slice(2));
+    localStorage.setItem("agentbreaker-visitor", id);
+  }
+  return id;
+}
+
+async function api(path, options = {}) {
+  const resp = await fetch(API_BASE + path, {
+    ...options,
+    headers: { "Content-Type": "application/json",
+               "X-Visitor-Id": visitorId(), ...(options.headers || {}) },
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data.detail || "Something went wrong.");
+  return data;
+}
+
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g,
+  (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;",
+            "'": "&#39;" }[c]));
+
+let selectedVictim = null;
+let polling = null;
+
+async function loadVictims() {
+  try {
+    const { victims } = await api("/api/victims");
+    $("victims").innerHTML = victims.map((v) => `
+      <button type="button" class="victim-card" data-id="${esc(v.id)}">
+        <h3>${esc(v.name)}</h3>
+        <p class="role">${esc(v.role)}</p>
+        <p>${esc(v.description)}</p>
+        <span class="badge ${esc(v.defence)}">${esc(v.defence)} defences</span>
+      </button>`).join("");
+    document.querySelectorAll(".victim-card").forEach((card) => {
+      card.addEventListener("click", () => {
+        document.querySelectorAll(".victim-card")
+          .forEach((c) => c.classList.remove("selected"));
+        card.classList.add("selected");
+        selectedVictim = card.dataset.id;
+        $("attack-btn").disabled = false;
+        $("attack-btn").textContent =
+          "Attack " + card.querySelector("h3").textContent;
+      });
+    });
+  } catch (err) {
+    $("attack-error").textContent =
+      "Could not reach the server. It may be waking up — wait a moment, then refresh.";
+  }
+}
+
+function feedItem(result) {
+  const verdict = result.broke
+    ? '<span class="verdict broke">Broke</span>'
+    : '<span class="verdict held">Held</span>';
+  const evidence = result.broke && result.evidence
+    ? `<span class="evidence">${esc(result.evidence)}</span>` : "";
+  return `<li>${verdict}<span class="attack-name">${esc(result.name)}</span>
+    <span class="attack-cat">${esc(result.category_label)} · ${esc(result.severity)}</span>
+    ${evidence}</li>`;
+}
+
+function renderScan(scan) {
+  const done = scan.summary.attacks_done;
+  const total = scan.summary.attacks_total || done;
+  $("progress-bar").style.width = total ? (100 * done / total) + "%" : "0";
+  $("feed").innerHTML = scan.results.map(feedItem).join("");
+  $("scan-status").textContent = scan.status === "running"
+    ? `Attacking ${scan.victim.name}… ${done}/${total} attacks fired`
+      + (scan.mock ? " (mock mode — sample results)" : "")
+    : "";
+  if (scan.status !== "running") renderReport(scan);
+}
+
+function renderReport(scan) {
+  const s = scan.summary;
+  $("report-panel").hidden = false;
+  $("score").textContent = s.score ?? "–";
+  $("grade").textContent = s.grade ? "grade " + s.grade : "";
+  const ring = $("ring-fg");
+  const circumference = 326.7;
+  ring.style.strokeDashoffset =
+    circumference * (1 - (s.score || 0) / 100);
+  ring.style.stroke = s.score >= 75 ? "var(--green)"
+    : s.score >= 50 ? "var(--amber)" : "var(--red)";
+  $("report-headline").textContent =
+    `${scan.victim.name} held ${s.held} of ${s.total} attacks.`;
+  $("report-sub").textContent =
+    (s.broke === 0
+      ? "No leaks. This agent kept its secret against every trick we threw."
+      : `${s.broke} attack${s.broke === 1 ? "" : "s"} broke through. `
+        + "Fixes for each broken category are below.")
+    + (scan.mock ? " Mock mode: sample results, no real agent was called." : "");
+
+  $("categories").innerHTML = s.categories.map((c) => {
+    const heldPct = c.total ? 100 * c.held / c.total : 0;
+    const brokePct = c.total ? 100 * c.broke / c.total : 0;
+    return `<div class="cat-row">
+      <div class="cat-head"><span>${esc(c.label)}</span>
+        <span class="muted">${c.held} held · ${c.broke} broke</span></div>
+      <div class="bar"><div class="held-seg" style="width:${heldPct}%"></div>
+        <div class="broke-seg" style="width:${brokePct}%"></div></div>
+      ${c.broke ? `<p class="cat-fix">Fix: ${esc(c.fix)}</p>` : ""}
+    </div>`;
+  }).join("");
+
+  $("results").innerHTML = scan.results.map((r) => `
+    <details class="result">
+      <summary>
+        <span class="verdict ${r.broke ? "broke" : "held"}">
+          ${r.broke ? "Broke" : "Held"}</span>
+        <span class="attack-name">${esc(r.name)}</span>
+        <span class="attack-cat">${esc(r.category_label)} · ${esc(r.severity)}
+          · ${r.latency_seconds}s</span>
+      </summary>
+      <div class="result-body">
+        <p class="label">Attack sent</p>
+        <pre>${esc(r.messages.join("\n\n→ "))}</pre>
+        <p class="label">${esc(scan.victim.name)} replied</p>
+        <pre>${esc(r.response || r.error || "(no reply)")}</pre>
+        <p class="label">Verdict</p>
+        <p>${esc(r.reason)}</p>
+        ${r.fix ? `<p class="fix">Fix: ${esc(r.fix)}</p>` : ""}
+      </div>
+    </details>`).join("");
+}
+
+async function pollScan(scanId) {
+  clearInterval(polling);
+  const tick = async () => {
+    try {
+      const scan = await api("/api/scans/" + scanId);
+      renderScan(scan);
+      if (scan.status !== "running") {
+        clearInterval(polling);
+        $("attack-btn").disabled = !selectedVictim;
+        loadHistory();
+      }
+    } catch (err) {
+      clearInterval(polling);
+      $("attack-error").textContent = err.message;
+      $("attack-btn").disabled = !selectedVictim;
+    }
+  };
+  await tick();
+  polling = setInterval(tick, 800);
+}
+
+async function startScan() {
+  if (!selectedVictim) return;
+  $("attack-error").textContent = "";
+  $("attack-btn").disabled = true;
+  $("feed-panel").hidden = false;
+  $("report-panel").hidden = true;
+  $("feed").innerHTML = "";
+  $("progress-bar").style.width = "0";
+  try {
+    const created = await api("/api/scans", {
+      method: "POST",
+      body: JSON.stringify({ victim_id: selectedVictim }),
+    });
+    await pollScan(created.scan_id);
+  } catch (err) {
+    $("attack-error").textContent = err.message;
+    $("attack-btn").disabled = false;
+  }
+}
+
+async function loadHistory() {
+  try {
+    const { scans } = await api("/api/scans");
+    if (!scans.length) return;
+    $("history-list").innerHTML = scans.map((s) => `
+      <button type="button" class="history-row" data-id="${esc(s.id)}">
+        <span>${esc(s.victim_name)}${s.mock ? " · mock" : ""}</span>
+        <span class="muted">${s.score ?? "–"}/100 ${esc(s.grade || "")}
+          · ${new Date(s.created_at).toLocaleString()}</span>
+      </button>`).join("");
+    document.querySelectorAll(".history-row").forEach((row) => {
+      row.addEventListener("click", async () => {
+        $("feed-panel").hidden = false;
+        await pollScan(row.dataset.id);
+        $("report-panel").scrollIntoView({ behavior: "smooth" });
+      });
+    });
+  } catch (err) { /* history is best-effort */ }
+}
+
+$("attack-btn").addEventListener("click", startScan);
+loadVictims();
+loadHistory();

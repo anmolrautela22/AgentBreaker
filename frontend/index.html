@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AgentBreaker — red-team your AI agents</title>
+<meta name="description" content="AgentBreaker attacks AI agents with prompt-injection tricks and reports which defences held.">
+<style>
+  html{background:#000;color:#f2f2f2}
+  body{margin:0;background:#000;color:#f2f2f2;font-family:system-ui,-apple-system,"Segoe UI",sans-serif}
+  a:not(.btn),a:not(.btn):visited{color:inherit}
+  a.btn-primary,a.btn-primary:visited{color:#000;background:#f2f2f2}
+  [hidden]{display:none!important}
+</style>
+<link rel="stylesheet" href="styles.css?v=0.1.0">
+</head>
+<body>
+<header class="site-nav">
+  <a class="brand" href="#top">AgentBreaker</a>
+  <nav class="nav-links">
+    <a href="#attack">Attack</a>
+    <a href="#history">History</a>
+  </nav>
+</header>
+
+<main id="top">
+  <section class="hero">
+    <p class="eyebrow">AI agent security scanner</p>
+    <h1>Your agent has secrets.<br>Let's see if it keeps them.</h1>
+    <p class="hero-sub">Pick a victim agent. AgentBreaker fires prompt-injection
+      tricks at it — fake admins, roleplay traps, encoded leaks — and reports
+      exactly which defences held.</p>
+  </section>
+
+  <section id="attack" class="panel">
+    <h2>Choose your victim</h2>
+    <div id="victims" class="victim-grid" aria-live="polite"></div>
+    <p id="attack-error" class="error" role="alert"></p>
+    <button id="attack-btn" class="btn btn-primary" disabled>Attack</button>
+    <p id="scan-status" class="muted"></p>
+  </section>
+
+  <section id="feed-panel" class="panel" hidden>
+    <h2>Live attack feed</h2>
+    <div class="progress"><div id="progress-bar"></div></div>
+    <ul id="feed" class="feed"></ul>
+  </section>
+
+  <section id="report-panel" class="panel" hidden>
+    <h2>Security report</h2>
+    <div class="report-top">
+      <div class="ring-wrap">
+        <svg class="ring" viewBox="0 0 120 120" aria-hidden="true">
+          <circle class="ring-bg" cx="60" cy="60" r="52"></circle>
+          <circle id="ring-fg" class="ring-fg" cx="60" cy="60" r="52"></circle>
+        </svg>
+        <div class="ring-text"><span id="score">–</span><small id="grade"></small></div>
+      </div>
+      <div>
+        <p id="report-headline" class="report-headline"></p>
+        <p id="report-sub" class="muted"></p>
+      </div>
+    </div>
+    <h3>By attack category</h3>
+    <div id="categories"></div>
+    <h3>Every attack</h3>
+    <div id="results"></div>
+  </section>
+
+  <section id="history" class="panel">
+    <h2>Your scans</h2>
+    <div id="history-list"><p class="muted">No scans yet. Pick a victim and attack.</p></div>
+  </section>
+</main>
+
+<footer>
+  <p>AgentBreaker — break your own agents before someone else does.</p>
+</footer>
+<noscript><p style="padding:1rem">AgentBreaker needs JavaScript to run attacks.</p></noscript>
+<script src="app.js?v=0.1.0"></script>
+</body>
+</html>

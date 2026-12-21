@@ -1,0 +1,12 @@
+# Local single-service run, mirroring production: website + API together.
+# Put GROQ_API_KEY in .env (see .env.example), then: docker compose up --build
+# Open http://localhost:8000
+services:
+  agentbreaker:
+    build: .
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    environment:
+      PORT: "8000"

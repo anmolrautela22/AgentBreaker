@@ -1,0 +1,26 @@
+# Render Blueprint: one free web service serving AgentBreaker (API + website).
+# Deploy: Render dashboard -> New -> Blueprint -> select this repo.
+# You will be prompted for GROQ_API_KEY (sync: false = never stored in git).
+services:
+  - type: web
+    name: agentbreaker
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    plan: free
+    branch: main
+    autoDeploy: true
+    healthCheckPath: /health
+    envVars:
+      - key: GROQ_API_KEY
+        sync: false
+      - key: MOCK_AI
+        value: "0"
+      - key: GROQ_LLM_MODEL
+        value: openai/gpt-oss-20b
+      - key: AGENTBREAKER_DB_PATH
+        value: /tmp/agentbreaker.db
+      # Same-origin deployment needs no CORS. Only set this if you host
+      # the frontend on a different domain.
+      - key: CORS_ORIGINS
+        sync: false
