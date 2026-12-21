@@ -80,7 +80,7 @@ def add_result(scan_id: str, result: dict) -> None:
             (scan_id, result["attack_id"], json.dumps(result)))
 
 
-def finish_scan(scan_id: str, score: int, grade: str,
+def finish_scan(scan_id: str, score: int | None, grade: str | None,
                 status: str = "done") -> None:
     with _LOCK, _connect() as conn:
         conn.execute(
@@ -118,4 +118,29 @@ def list_scans(visitor_id: str, limit: int = 50) -> list[dict]:
         item = dict(row)
         item["mock"] = bool(item["mock"])
         out.append(item)
+    # Incomplete marker: any stored result that errored (not tested).
+    # Computed from payloads so older scans are marked too.
+    if out:
+        ids = [item["id"] for item in out]
+        marks = ",".join("?" * len(ids))
+        with _connect() as conn:
+            payload_rows = conn.execute(
+                f"SELECT scan_id, payload FROM results "
+                f"WHERE scan_id IN ({marks})", ids).fetchall()
+        error_counts: dict[str, int] = {}
+        for r in payload_rows:
+            try:
+                payload = json.loads(r["payload"])
+            except Exception:
+                continue
+            verdict = payload.get("verdict")
+            is_error = verdict == "error" or (
+                verdict is None and payload.get("error")
+                and not payload.get("broke"))
+            if is_error:
+                error_counts[r["scan_id"]] = (
+                    error_counts.get(r["scan_id"], 0) + 1)
+        for item in out:
+            item["error_count"] = error_counts.get(item["id"], 0)
+            item["incomplete"] = item["error_count"] > 0
     return out

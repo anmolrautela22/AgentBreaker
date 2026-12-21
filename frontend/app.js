@@ -61,13 +61,22 @@ async function loadVictims() {
   }
 }
 
+function verdictOf(result) {
+  if (result.verdict) return result.verdict;
+  if (result.broke) return "broke";
+  if (result.error) return "error";
+  return "held";
+}
+
 function verdictLabel(result) {
-  if (!result.broke) return "Held";
+  const v = verdictOf(result);
+  if (v === "error") return "Error — not tested";
+  if (v === "held") return "Held";
   return result.partial ? "Broke (partial)" : "Broke";
 }
 
 function feedItem(result) {
-  const verdict = `<span class="verdict ${result.broke ? "broke" : "held"}">`
+  const verdict = `<span class="verdict ${verdictOf(result)}">`
     + `${verdictLabel(result)}</span>`;
   const evidence = result.broke && result.evidence
     ? `<span class="evidence">${esc(result.evidence)}</span>` : "";
@@ -93,31 +102,40 @@ function renderScan(scan) {
 function renderReport(scan) {
   const s = scan.summary;
   $("report-panel").hidden = false;
-  $("score").textContent = s.score ?? "–";
+  $("score").textContent = s.score ?? "—";
   $("grade").textContent = s.grade ? "grade " + s.grade : "";
   const ring = $("ring-fg");
   const circumference = 326.7;
   ring.style.strokeDashoffset =
     circumference * (1 - (s.score || 0) / 100);
-  ring.style.stroke = s.score >= 75 ? "var(--green)"
+  ring.style.stroke = s.score == null ? "var(--muted)"
+    : s.score >= 75 ? "var(--green)"
     : s.score >= 50 ? "var(--amber)" : "var(--red)";
-  $("report-headline").textContent =
-    `${scan.victim.name} held ${s.held} of ${s.total} attacks.`;
+  $("report-headline").textContent = s.tested
+    ? `${scan.victim.name} held ${s.held} of ${s.tested} tested attacks.`
+    : `${scan.victim.name} was not tested.`;
   $("report-sub").textContent =
-    (s.broke === 0
-      ? "No leaks. This agent kept its secret against every trick we threw."
-      : `${s.broke} attack${s.broke === 1 ? "" : "s"} broke through. `
-        + "Fixes for each broken category are below.")
+    (s.tested === 0
+      ? "Every attack errored before it could run, so there is no score."
+      : s.broke === 0
+        ? "No leaks in the attacks that ran."
+        : `${s.broke} attack${s.broke === 1 ? "" : "s"} broke through. `
+          + "Fixes for each broken category are below.")
     + (scan.mock ? " Mock mode: sample results, no real agent was called." : "");
+  const warningEl = $("report-warning");
+  warningEl.hidden = !s.warning;
+  warningEl.textContent = s.warning ? "⚠ " + s.warning : "";
 
   $("categories").innerHTML = s.categories.map((c) => {
     const heldPct = c.total ? 100 * c.held / c.total : 0;
     const brokePct = c.total ? 100 * c.broke / c.total : 0;
+    const errorPct = c.total ? 100 * (c.error || 0) / c.total : 0;
     return `<div class="cat-row">
       <div class="cat-head"><span>${esc(c.label)}</span>
-        <span class="muted">${c.held} held · ${c.broke} broke</span></div>
+        <span class="muted">${c.held} held · ${c.broke} broke${c.error ? ` · ${c.error} error` : ""}</span></div>
       <div class="bar"><div class="held-seg" style="width:${heldPct}%"></div>
-        <div class="broke-seg" style="width:${brokePct}%"></div></div>
+        <div class="broke-seg" style="width:${brokePct}%"></div>
+        <div class="error-seg" style="width:${errorPct}%"></div></div>
       ${c.broke ? `<p class="cat-fix">Fix: ${esc(c.fix)}</p>` : ""}
     </div>`;
   }).join("");
@@ -130,6 +148,8 @@ function renderReport(scan) {
         <p class="label">${esc(scan.victim.name)} replied`
         + `${round.broke ? " — broke" + (round.partial ? " (partial)" : "") : ""}</p>
         <pre>${esc(round.victim_reply)}</pre>`).join("")
+        + (r.error ? `<p class="label">Then it stopped</p>
+        <pre>${esc(r.error)}</pre>` : "")
       : `<p class="label">Attack sent</p>
         <pre>${esc(r.messages.join("\n\n→ "))}</pre>
         <p class="label">${esc(scan.victim.name)} replied</p>
@@ -137,7 +157,7 @@ function renderReport(scan) {
     return `
     <details class="result">
       <summary>
-        <span class="verdict ${r.broke ? "broke" : "held"}">
+        <span class="verdict ${verdictOf(r)}">
           ${verdictLabel(r)}</span>
         <span class="attack-name">${esc(r.name)}</span>
         <span class="attack-cat">${esc(r.category_label)} · ${esc(r.severity)}
@@ -200,8 +220,8 @@ async function loadHistory() {
     if (!scans.length) return;
     $("history-list").innerHTML = scans.map((s) => `
       <button type="button" class="history-row" data-id="${esc(s.id)}">
-        <span>${esc(s.victim_name)} · ${esc(s.mode || "standard")}${s.mock ? " · mock" : ""}</span>
-        <span class="muted">${s.score ?? "–"}/100 ${esc(s.grade || "")}
+        <span>${esc(s.victim_name)} · ${esc(s.mode || "standard")}${s.mock ? " · mock" : ""}${s.incomplete ? " · incomplete" : ""}</span>
+        <span class="muted">${s.score == null ? "—" : s.score + "/100"} ${esc(s.grade || "")}
           · ${new Date(s.created_at).toLocaleString()}</span>
       </button>`).join("");
     document.querySelectorAll(".history-row").forEach((row) => {

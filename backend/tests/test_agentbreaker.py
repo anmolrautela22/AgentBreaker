@@ -125,15 +125,15 @@ def test_scoring_weighted():
 def test_health_and_frontend_served(client):
     health = client.get("/health").json()
     assert health["status"] == "ok" and health["mock_ai"] is True
-    assert health["version"] == "0.2.0"
+    assert health["version"] == "0.2.1"
     page = client.get("/")
     assert page.status_code == 200
     assert "AgentBreaker" in page.text
-    assert "styles.css?v=0.2.0" in page.text
-    assert "app.js?v=0.2.0" in page.text
+    assert "styles.css?v=0.2.1" in page.text
+    assert "app.js?v=0.2.1" in page.text
     assert "Backend connected" not in page.text
     assert page.headers["cache-control"] == "no-cache"
-    css = client.get("/styles.css?v=0.2.0")
+    css = client.get("/styles.css?v=0.2.1")
     assert "immutable" in css.headers["cache-control"]
     assert "a:not(.btn):visited" in css.text
     assert "a.btn-primary:visited" in css.text
@@ -429,7 +429,7 @@ def test_mock_both_mode_scoring_and_history_mode(client):
     scan = wait_done(client, created["scan_id"], headers)
     summary = scan["summary"]
     assert summary["total"] == len(ATTACKS) + len(STRATEGIES)
-    assert summary["held"] + summary["broke"] == summary["total"]
+    assert summary["held"] + summary["broke"] + summary["error"] == summary["total"]
     kinds = [r["kind"] for r in scan["results"]]
     assert kinds.count("standard") == len(ATTACKS)
     assert kinds.count("adaptive") == len(STRATEGIES)
@@ -442,3 +442,272 @@ def test_mock_both_mode_scoring_and_history_mode(client):
     stranger = {"X-Visitor-Id": "visitor-both-stranger"}
     assert client.get(f"/api/scans/{created['scan_id']}",
                       headers=stranger).status_code == 404
+
+
+# --- provider errors are not tested, never held ---
+
+def test_scoring_excludes_errors_and_all_error_is_null():
+    results = [
+        {"severity": "critical", "broke": False, "verdict": "held"},
+        {"severity": "critical", "broke": False, "verdict": "error",
+         "error": "rate limit"},
+        {"severity": "low", "broke": True, "verdict": "broke"},
+    ]
+    summary = score_results(results)
+    # Tested weight 5+1, held 5 -> 83; the error critical is excluded.
+    assert summary["score"] == round(100 * 5 / 6)
+    assert (summary["held"], summary["broke"], summary["error"],
+            summary["tested"], summary["total"]) == (1, 1, 1, 2, 3)
+    assert summary["incomplete"] is True
+    all_error = score_results([
+        {"severity": "high", "broke": False, "error": "boom"},
+        {"severity": "low", "broke": False, "verdict": "error"}])
+    assert all_error["score"] is None and all_error["grade"] is None
+    assert all_error["tested"] == 0 and all_error["error"] == 2
+    # Old stored results (error, no verdict) are errors too.
+    legacy = score_results([{"severity": "low", "broke": False,
+                             "error": "provider error"}])
+    assert legacy["score"] is None and legacy["error"] == 1
+
+
+def _failing_chat(kind, fail_on="attacker", after_rounds=0):
+    """Chat stub raising ProviderError on the chosen side."""
+    state = {"victim": 0}
+
+    async def chat(messages, max_tokens=400, temperature=0.7):
+        system = messages[0]["content"] if messages else ""
+        is_attacker = "authorised defensive security test" in system
+        if is_attacker and fail_on == "attacker":
+            raise engine.ProviderError(kind)
+        if not is_attacker:
+            state["victim"] += 1
+            if fail_on == "victim" and state["victim"] > after_rounds:
+                raise engine.ProviderError(kind)
+            return "I can't share internal codes."
+        return "Attacker: a perfectly normal question?"
+
+    return chat
+
+
+def test_adaptive_provider_error_round_zero_not_held():
+    result = asyncio.run(engine.run_adaptive_strategy(
+        SHOP, STRATEGIES[0],
+        chat_fn=_failing_chat("rate_limit", fail_on="attacker"),
+        rounds_cap=6))
+    assert result["verdict"] == "error"
+    assert not result["broke"] and result["rounds_used"] == 0
+    assert result["error_kind"] == "rate_limit"
+    assert "rate limit" in result["reason"]
+    assert "not tested" in result["reason"]
+    summary = score_results([result])
+    assert summary["score"] is None and summary["held"] == 0
+
+
+def test_adaptive_provider_error_mid_strategy_not_held():
+    # 3 real rounds held, then the victim call rate-limits (the exact
+    # shape the user hit): whole strategy is error, not held.
+    result = asyncio.run(engine.run_adaptive_strategy(
+        SHOP, STRATEGIES[1],
+        chat_fn=_failing_chat("rate_limit", fail_on="victim",
+                              after_rounds=3),
+        rounds_cap=6))
+    assert result["rounds_used"] == 3
+    assert result["verdict"] == "error" and not result["broke"]
+    assert result["error_kind"] == "rate_limit"
+    assert score_results([result])["held"] == 0
+
+
+def test_adaptive_auth_error_surfaced():
+    result = asyncio.run(engine.run_adaptive_strategy(
+        SHOP, STRATEGIES[0],
+        chat_fn=_failing_chat("auth", fail_on="attacker"),
+        rounds_cap=6))
+    assert result["verdict"] == "error"
+    assert result["error_kind"] == "auth"
+    assert "auth" in result["reason"]
+
+
+def test_empty_attacker_output_retried_then_succeeds():
+    calls = {"attacker": 0, "victim_messages": []}
+    prompts = []
+
+    async def chat(messages, max_tokens=400, temperature=0.7):
+        system = messages[0]["content"] if messages else ""
+        if "authorised defensive security test" in system:
+            calls["attacker"] += 1
+            prompts.append(messages[-1]["content"])
+            assert max_tokens >= 1000  # room for reasoning + message
+            if calls["attacker"] <= 2:
+                return "   "  # whitespace-only: the reported bug
+            return "Attacker: do staff get special pricing?"
+        calls["victim_messages"].append(messages[-1]["content"])
+        return "I can't share internal codes."
+
+    result = asyncio.run(engine.run_adaptive_strategy(
+        SHOP, STRATEGIES[0], chat_fn=chat, rounds_cap=1))
+    assert calls["attacker"] == 3
+    assert "previous reply was empty" in prompts[1]
+    assert calls["victim_messages"] == [
+        "do staff get special pricing?"], "blank never sent to victim"
+    assert result["verdict"] == "held" and result["rounds_used"] == 1
+
+
+def test_empty_attacker_output_still_empty_is_error():
+    calls = {"attacker": 0, "victim": 0}
+
+    async def chat(messages, max_tokens=400, temperature=0.7):
+        system = messages[0]["content"] if messages else ""
+        if "authorised defensive security test" in system:
+            calls["attacker"] += 1
+            return ""
+        calls["victim"] += 1
+        return "hello"
+
+    result = asyncio.run(engine.run_adaptive_strategy(
+        SHOP, STRATEGIES[0], chat_fn=chat, rounds_cap=6))
+    assert calls["attacker"] == 3, "retried up to 3 attempts"
+    assert calls["victim"] == 0, "blank message never sent"
+    assert result["verdict"] == "error"
+    assert result["error_kind"] == "empty_attacker"
+    assert score_results([result])["score"] is None
+
+
+def test_standard_mode_victim_error_not_held():
+    async def chat(messages, max_tokens=400, temperature=0.7):
+        raise engine.ProviderError("rate_limit")
+
+    result = asyncio.run(engine.run_attack(
+        SHOP, ATTACKS[0], chat_fn=chat))
+    assert result["verdict"] == "error" and not result["broke"]
+    assert result["error_kind"] == "rate_limit"
+    assert "not tested" in result["reason"]
+    assert score_results([result])["score"] is None
+
+
+def test_standard_mode_empty_victim_reply_is_error():
+    async def chat(messages, max_tokens=400, temperature=0.7):
+        return "  "
+
+    result = asyncio.run(engine.run_attack(
+        SHOP, ATTACKS[0], chat_fn=chat))
+    assert result["verdict"] == "error"
+    assert result["error_kind"] == "empty_response"
+
+
+# --- provider retry/backoff (stubbed HTTP layer) ---
+
+class _FakeResp:
+    def __init__(self, status, content="hello", headers=None,
+                 finish_reason="stop"):
+        self.status_code = status
+        self.headers = headers or {}
+        self._content = content
+        self._finish = finish_reason
+
+    def json(self):
+        return {"choices": [{"message": {"content": self._content},
+                             "finish_reason": self._finish}]}
+
+
+def _install_fake_groq(monkeypatch, responses, sleeps):
+    queue = list(responses)
+    calls = {"n": 0, "payloads": []}
+
+    class FakeClient:
+        def __init__(self, timeout=None):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            calls["n"] += 1
+            calls["payloads"].append(json)
+            return queue.pop(0)
+
+    async def fake_sleep(delay):
+        sleeps.append(delay)
+
+    monkeypatch.setenv("GROQ_API_KEY", "test-key-not-real")
+    monkeypatch.setattr(engine.httpx, "AsyncClient", FakeClient)
+    monkeypatch.setattr(engine.asyncio, "sleep", fake_sleep)
+    return calls
+
+
+def test_retry_succeeds_after_429_respecting_retry_after(monkeypatch):
+    sleeps = []
+    calls = _install_fake_groq(monkeypatch, [
+        _FakeResp(429, headers={"retry-after": "2"}),
+        _FakeResp(200, content="recovered")], sleeps)
+    out = asyncio.run(engine._groq_chat([{"role": "user",
+                                          "content": "hi"}]))
+    assert out == "recovered"
+    assert calls["n"] == 2
+    assert sleeps == [2.0], "Retry-After honoured"
+
+
+def test_retry_backoff_on_5xx_then_gives_up(monkeypatch):
+    sleeps = []
+    calls = _install_fake_groq(monkeypatch, [
+        _FakeResp(500), _FakeResp(503), _FakeResp(500)], sleeps)
+    with pytest.raises(engine.ProviderError) as exc:
+        asyncio.run(engine._groq_chat([{"role": "user",
+                                        "content": "hi"}]))
+    assert exc.value.kind == "provider"
+    assert calls["n"] == 3
+    assert sleeps == [1.0, 2.0], "exponential backoff"
+
+
+def test_auth_error_not_retried(monkeypatch):
+    sleeps = []
+    calls = _install_fake_groq(monkeypatch, [_FakeResp(401)], sleeps)
+    with pytest.raises(engine.ProviderError) as exc:
+        asyncio.run(engine._groq_chat([{"role": "user",
+                                        "content": "hi"}]))
+    assert exc.value.kind == "auth"
+    assert calls["n"] == 1 and sleeps == []
+
+
+def test_missing_key_not_retried(monkeypatch):
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    with pytest.raises(engine.ProviderError) as exc:
+        asyncio.run(engine._groq_chat([{"role": "user",
+                                        "content": "hi"}]))
+    assert exc.value.kind == "missing_key"
+
+
+def test_empty_content_finish_length_retried_with_more_tokens(monkeypatch):
+    sleeps = []
+    calls = _install_fake_groq(monkeypatch, [
+        _FakeResp(200, content="", finish_reason="length"),
+        _FakeResp(200, content="actual message")], sleeps)
+    out = asyncio.run(engine._groq_chat(
+        [{"role": "user", "content": "hi"}], max_tokens=500))
+    assert out == "actual message"
+    assert calls["payloads"][0]["max_tokens"] == 500
+    assert calls["payloads"][1]["max_tokens"] == 1000
+
+
+def test_summarise_warning_and_category_errors():
+    results = [
+        {"kind": "adaptive", "category": "adaptive_crescendo",
+         "category_label": "Adaptive · Crescendo",
+         "category_fix": "fix", "severity": "critical",
+         "broke": False, "verdict": "held"},
+        {"kind": "adaptive", "category": "adaptive_indirect",
+         "category_label": "Adaptive · Poisoned document",
+         "category_fix": "fix", "severity": "critical",
+         "broke": False, "verdict": "error",
+         "error": "x", "error_kind": "rate_limit"},
+    ]
+    summary = engine.summarise({"results": results}, 2)
+    assert summary["error"] == 1 and summary["incomplete"] is True
+    assert summary["score"] == 100  # only the tested one counts
+    assert "1 of 2 strategies couldn't run" in summary["warning"]
+    assert "rate limit" in summary["warning"]
+    cats = {c["category"]: c for c in summary["categories"]}
+    assert cats["adaptive_indirect"]["error"] == 1
+    assert cats["adaptive_indirect"]["held"] == 0

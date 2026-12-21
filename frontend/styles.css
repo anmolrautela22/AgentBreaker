@@ -86,6 +86,7 @@ main{max-width:920px;margin:0 auto;padding:0 1.25rem 3rem}
   letter-spacing:.08em;white-space:nowrap}
 .verdict.held{color:var(--green)}
 .verdict.broke{color:var(--red)}
+.verdict.error{color:var(--amber)}
 .feed .attack-name{font-weight:600}
 .feed .attack-cat{color:var(--muted);font-size:.85rem}
 .feed .evidence{color:var(--red);font-size:.85rem;word-break:break-word}
@@ -109,6 +110,7 @@ main{max-width:920px;margin:0 auto;padding:0 1.25rem 3rem}
 .bar{height:8px;background:#222;border-radius:999px;overflow:hidden;display:flex}
 .bar .held-seg{background:var(--green)}
 .bar .broke-seg{background:var(--red)}
+.bar .error-seg{background:repeating-linear-gradient(45deg,#555 0 4px,#333 4px 8px)}
 .cat-fix{color:var(--muted);font-size:.88rem;margin:.35rem 0 0}
 
 details.result{border:1px solid var(--border);border-radius:10px;
@@ -132,3 +134,5 @@ details.result summary{cursor:pointer;display:flex;gap:.75rem;
 footer{border-top:1px solid var(--border);padding:1.5rem 1.25rem;
   color:var(--muted);text-align:center;font-size:.9rem}
 @media (max-width:560px){.hero{padding-top:2.5rem}.panel{padding:1.1rem}}
+
+.report-warning{color:var(--amber);border:1px solid var(--amber);border-radius:10px;padding:.6rem .9rem}
