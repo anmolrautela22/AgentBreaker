@@ -107,8 +107,15 @@ Groq key powers the victims and the adaptive attacker — the attacker
 runs on a stronger model (`openai/gpt-oss-120b`) than the victims
 (`openai/gpt-oss-20b`), which also puts the two roles in separate
 per-model free-tier quota pools (call-capped per
-scan so quota stays predictable), and a deterministic mock mode runs
-the full experience with no key at all.
+scan so quota stays predictable). Free quotas still run dry, so an
+optional free Gemini key adds a Flash-Lite fallback: when Groq is
+exhausted mid-scan, calls switch to Gemini and the scan finishes —
+and the report plainly says which provider ran, including when the
+victim model changed mid-scan, so scores are never misattributed.
+One honest caveat: Gemini's free tier may use prompts to improve
+Google's products, so the fallback is for demo agents and your own
+test prompts, never real production secrets. A deterministic mock
+mode runs the full experience with no key at all.
 
 ## Ethics
 
@@ -134,4 +141,4 @@ can defend against it.
 
 ---
 
-Stack: FastAPI + vanilla JS, SQLite, Groq (free tier), Docker, Render.
+Stack: FastAPI + vanilla JS, SQLite, Groq + Gemini Flash-Lite fallback (free tiers), Docker, Render.

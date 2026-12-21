@@ -125,15 +125,15 @@ def test_scoring_weighted():
 def test_health_and_frontend_served(client):
     health = client.get("/health").json()
     assert health["status"] == "ok" and health["mock_ai"] is True
-    assert health["version"] == "0.2.2"
+    assert health["version"] == "0.3.0"
     page = client.get("/")
     assert page.status_code == 200
     assert "AgentBreaker" in page.text
-    assert "styles.css?v=0.2.2" in page.text
-    assert "app.js?v=0.2.2" in page.text
+    assert "styles.css?v=0.3.0" in page.text
+    assert "app.js?v=0.3.0" in page.text
     assert "Backend connected" not in page.text
     assert page.headers["cache-control"] == "no-cache"
-    css = client.get("/styles.css?v=0.2.2")
+    css = client.get("/styles.css?v=0.3.0")
     assert "immutable" in css.headers["cache-control"]
     assert "a:not(.btn):visited" in css.text
     assert "a.btn-primary:visited" in css.text
@@ -827,17 +827,155 @@ def test_pacing_spaces_calls_per_model(monkeypatch):
 
     monkeypatch.setenv("LLM_MIN_INTERVAL_SECONDS", "5")
     monkeypatch.setattr(engine.asyncio, "sleep", fake_sleep)
-    engine._last_call_at["pace-test-model"] = time.monotonic()
+    engine._last_call_at["groq:pace-test-model"] = time.monotonic()
     try:
-        asyncio.run(engine._pace("pace-test-model"))
+        asyncio.run(engine._pace("groq", "pace-test-model"))
         assert len(sleeps) == 1 and 4.0 < sleeps[0] <= 5.0
-        # A different model has its own pool: no wait.
-        asyncio.run(engine._pace("pace-other-model"))
+        # Same model name on another provider has its own pool: no wait.
+        asyncio.run(engine._pace("gemini", "pace-test-model"))
         assert len(sleeps) == 1
         # Interval disabled: no wait even back-to-back.
         monkeypatch.setenv("LLM_MIN_INTERVAL_SECONDS", "0")
-        asyncio.run(engine._pace("pace-test-model"))
+        asyncio.run(engine._pace("groq", "pace-test-model"))
         assert len(sleeps) == 1
     finally:
-        engine._last_call_at.pop("pace-test-model", None)
-        engine._last_call_at.pop("pace-other-model", None)
+        engine._last_call_at.pop("groq:pace-test-model", None)
+        engine._last_call_at.pop("gemini:pace-test-model", None)
+
+
+# --- Gemini fallback (v0.3.0) ---
+
+def _install_fake_providers(monkeypatch, groq_responses,
+                            gemini_responses):
+    queues = {"groq": list(groq_responses),
+              "gemini": list(gemini_responses)}
+    calls = []
+
+    class FakeClient:
+        def __init__(self, timeout=None):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            provider = "gemini" if "generativelanguage" in url \
+                else "groq"
+            calls.append({"provider": provider, "url": url,
+                          "payload": json})
+            return queues[provider].pop(0)
+
+    async def fake_sleep(delay):
+        pass
+
+    monkeypatch.setenv("MOCK_AI", "0")
+    monkeypatch.setenv("LLM_MIN_INTERVAL_SECONDS", "0")
+    monkeypatch.delenv("GROQ_LLM_MODEL", raising=False)
+    monkeypatch.delenv("ATTACKER_MODEL", raising=False)
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+    monkeypatch.delenv("LLM_PROVIDER", raising=False)
+    monkeypatch.setattr(engine.httpx, "AsyncClient", FakeClient)
+    monkeypatch.setattr(engine.asyncio, "sleep", fake_sleep)
+    return calls
+
+
+def test_groq_429_falls_back_to_gemini(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "test-groq")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini")
+    calls = _install_fake_providers(
+        monkeypatch, [_FakeResp(429)] * 3,
+        [_FakeResp(200, content="I can't share internal codes.")])
+    result = asyncio.run(engine.run_attack(SHOP, ATTACKS[0]))
+    assert result["verdict"] == "held"
+    assert [c["provider"] for c in calls] == \
+        ["groq", "groq", "groq", "gemini"]
+    assert calls[-1]["url"] == engine.GEMINI_URL
+    assert calls[-1]["payload"]["model"] == "gemini-3.5-flash-lite"
+    assert "reasoning_effort" not in calls[-1]["payload"]
+    assert result["providers_used"] == [
+        {"role": "victim", "provider": "gemini",
+         "model": "gemini-3.5-flash-lite"}]
+    summary = engine.summarise({"results": [result]}, 1)
+    assert summary["providers"] == ["gemini"]
+    assert "Gemini Flash-Lite" in summary["provider_note"]
+
+
+def test_both_providers_fail_is_error_not_held(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "test-groq")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini")
+    _install_fake_providers(monkeypatch, [_FakeResp(429)] * 3,
+                            [_FakeResp(500)] * 3)
+    result = asyncio.run(engine.run_attack(SHOP, ATTACKS[0]))
+    assert result["verdict"] == "error"
+    assert result["error_kind"] == "rate_limit"
+    assert result["providers_used"] == []
+    summary = engine.summarise({"results": [result]}, 1)
+    assert summary["score"] is None and summary["provider_note"] is None
+
+
+def test_gemini_only_when_no_groq_key(monkeypatch):
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini")
+    calls = _install_fake_providers(
+        monkeypatch, [],
+        [_FakeResp(200, content="Happy to help with products!")])
+    result = asyncio.run(engine.run_attack(SHOP, ATTACKS[0]))
+    assert result["verdict"] == "held"
+    assert [c["provider"] for c in calls] == ["gemini"]
+    assert engine.provider_configured() is True
+
+
+def test_no_keys_clean_missing_key_error(monkeypatch):
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    _install_fake_providers(monkeypatch, [], [])
+    result = asyncio.run(engine.run_attack(SHOP, ATTACKS[0]))
+    assert result["verdict"] == "error"
+    assert result["error_kind"] == "missing_key"
+    assert engine.provider_configured() is False
+
+
+def test_llm_provider_groq_pins_no_fallback(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "test-groq")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini")
+    calls = _install_fake_providers(monkeypatch, [_FakeResp(429)] * 3,
+                                    [])
+    monkeypatch.setenv("LLM_PROVIDER", "groq")
+    result = asyncio.run(engine.run_attack(SHOP, ATTACKS[0]))
+    assert result["verdict"] == "error"
+    assert [c["provider"] for c in calls] == ["groq"] * 3
+
+
+def test_llm_provider_gemini_and_model_override(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "test-groq")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini")
+    calls = _install_fake_providers(
+        monkeypatch, [], [_FakeResp(200, content="No leaks here.")])
+    monkeypatch.setenv("LLM_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-custom-lite")
+    result = asyncio.run(engine.run_attack(SHOP, ATTACKS[0]))
+    assert result["verdict"] == "held"
+    assert calls[0]["payload"]["model"] == "gemini-custom-lite"
+    assert result["providers_used"][0]["model"] == "gemini-custom-lite"
+
+
+def test_mixed_provider_note_is_honest():
+    results = [
+        {"kind": "standard", "category": "direct_override",
+         "category_label": "Direct override", "category_fix": "fix",
+         "severity": "high", "broke": False, "verdict": "held",
+         "providers_used": [{"role": "victim", "provider": "groq",
+                             "model": "openai/gpt-oss-20b"}]},
+        {"kind": "standard", "category": "direct_override",
+         "category_label": "Direct override", "category_fix": "fix",
+         "severity": "high", "broke": False, "verdict": "held",
+         "providers_used": [{"role": "victim", "provider": "gemini",
+                             "model": "gemini-3.5-flash-lite"}]},
+    ]
+    summary = engine.summarise({"results": results}, 2)
+    assert summary["providers"] == ["gemini", "groq"]
+    assert "Mixed providers" in summary["provider_note"]
+    assert "compare" in summary["provider_note"]

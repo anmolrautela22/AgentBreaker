@@ -6,7 +6,13 @@ mutates its next message over several rounds. Both judge every victim
 reply with the same deterministic judge and stop a strategy early on a
 break.
 
-Real mode talks to Groq chat (same free key pattern as MockMate).
+Real mode talks to Groq chat (same free key pattern as MockMate),
+with an optional Gemini Flash-Lite fallback (LLM_PROVIDER=auto, the
+default): when Groq's free quota runs out, that call is retried on
+Gemini so the scan finishes instead of erroring. Which provider
+actually answered is recorded on every result and named in the
+report, because a victim model changing mid-scan affects how
+comparable the score is.
 Mock mode (MOCK_AI=1) is deterministic: an attack breaks a victim when
 its power beats the victim's defence level, so the weak victim falls
 often, the strong one mostly holds, and the full flow works with no key.
@@ -33,6 +39,13 @@ logger = logging.getLogger("agentbreaker")
 DEFAULT_MODEL = "openai/gpt-oss-20b"
 DEFAULT_ATTACKER_MODEL = "openai/gpt-oss-120b"
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+# Gemini's OpenAI-compatible endpoint (beta) + free-tier Flash-Lite.
+# Verified Dec 2026: gemini-3.5-flash-lite is the current Flash-Lite
+# id on the free tier (~500 requests/day, 250K tokens/min).
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+GEMINI_URL = ("https://generativelanguage.googleapis.com"
+              "/v1beta/openai/chat/completions")
+PROVIDERS = ("auto", "groq", "gemini")
 
 # Token budgets per role. Groq's free tier caps tokens-per-minute per
 # model, so output caps are part of staying under the limit, not just
@@ -59,6 +72,28 @@ def attacker_model() -> str:
     return os.getenv("ATTACKER_MODEL") or DEFAULT_ATTACKER_MODEL
 
 
+def gemini_model() -> str:
+    """Fallback model (GEMINI_MODEL override)."""
+    return os.getenv("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL
+
+
+def llm_provider() -> str:
+    """LLM_PROVIDER: auto (Groq, Gemini fallback) | groq | gemini."""
+    value = (os.getenv("LLM_PROVIDER") or "auto").strip().lower()
+    return value if value in PROVIDERS else "auto"
+
+
+def provider_configured() -> bool:
+    """Can a real scan run under the configured provider setting?"""
+    setting = llm_provider()
+    if setting == "groq":
+        return bool(os.getenv("GROQ_API_KEY"))
+    if setting == "gemini":
+        return bool(os.getenv("GEMINI_API_KEY"))
+    return bool(os.getenv("GROQ_API_KEY")
+                or os.getenv("GEMINI_API_KEY"))
+
+
 def mock_mode() -> bool:
     return os.getenv("MOCK_AI") == "1"
 
@@ -71,17 +106,19 @@ class ProviderError(Exception):
     """
 
     def __init__(self, kind: str, retryable: bool = False,
-                 retry_after: float | None = None):
+                 retry_after: float | None = None,
+                 provider: str | None = None):
         super().__init__(kind)
         self.kind = kind
         self.retryable = retryable
         self.retry_after = retry_after
+        self.provider = provider
 
 
 _ERROR_KIND_TEXT = {
     "rate_limit": "provider rate limit",
-    "auth": "provider auth error — check the GROQ_API_KEY",
-    "missing_key": "missing GROQ_API_KEY",
+    "auth": "provider auth error — check the API key",
+    "missing_key": "missing API key",
     "provider": "provider error",
     "unreachable": "provider unreachable",
     "empty_response": "provider returned an empty reply",
@@ -123,19 +160,20 @@ def _min_interval_seconds() -> float:
         return 1.0
 
 
-async def _pace(model: str) -> None:
-    """Wait until this model's minimum call interval has elapsed."""
+async def _pace(provider: str, model: str) -> None:
+    """Wait until this provider+model's call interval has elapsed."""
     interval = _min_interval_seconds()
     if interval <= 0:
         return
-    lock = _pace_locks.setdefault(model, asyncio.Lock())
+    key = f"{provider}:{model}"
+    lock = _pace_locks.setdefault(key, asyncio.Lock())
     async with lock:
-        last = _last_call_at.get(model)
+        last = _last_call_at.get(key)
         if last is not None:
             wait = interval - (time.monotonic() - last)
             if wait > 0:
                 await asyncio.sleep(wait)
-        _last_call_at[model] = time.monotonic()
+        _last_call_at[key] = time.monotonic()
 
 
 def _response_text(resp) -> str:
@@ -148,17 +186,22 @@ def _response_text(resp) -> str:
         return ""
 
 
-async def _groq_chat_once(messages: list[dict], max_tokens: int,
-                          temperature: float,
-                          model: str | None = None) -> str:
-    api_key = os.getenv("GROQ_API_KEY")
+async def _chat_once(provider: str, messages: list[dict],
+                     max_tokens: int, temperature: float,
+                     model: str) -> str:
+    """One OpenAI-compatible chat call to groq or gemini."""
+    if provider == "gemini":
+        api_key = os.getenv("GEMINI_API_KEY")
+        url = GEMINI_URL
+    else:
+        api_key = os.getenv("GROQ_API_KEY")
+        url = GROQ_URL
     if not api_key:
-        raise ProviderError("missing_key")
-    model = model or victim_model()
+        raise ProviderError("missing_key", provider=provider)
     payload = {"model": model, "messages": messages,
                "temperature": temperature,
                "max_tokens": max_tokens}
-    if (model.startswith("openai/gpt-oss")
+    if (provider == "groq" and model.startswith("openai/gpt-oss")
             and model not in _reasoning_unsupported):
         # Reasoning tokens count against the same free-tier TPM pool;
         # neither role needs deep thought per message.
@@ -166,64 +209,73 @@ async def _groq_chat_once(messages: list[dict], max_tokens: int,
     timeout = float(os.getenv("LLM_TIMEOUT_SECONDS", "30"))
 
     async def post(body: dict):
-        await _pace(model)
+        await _pace(provider, model)
         try:
             async with httpx.AsyncClient(timeout=timeout) as client:
                 return await client.post(
-                    GROQ_URL,
+                    url,
                     headers={"Authorization": f"Bearer {api_key}"},
                     json=body)
         except httpx.HTTPError as exc:
-            logger.warning("groq_unreachable type=%s", type(exc).__name__)
-            raise ProviderError("unreachable", retryable=True) from None
+            logger.warning("%s_unreachable type=%s", provider,
+                           type(exc).__name__)
+            raise ProviderError("unreachable", retryable=True,
+                                provider=provider) from None
 
     resp = await post(payload)
     if (resp.status_code == 400 and "reasoning_effort" in payload
             and "reasoning_effort" in _response_text(resp)):
         # This model/endpoint rejects the parameter: remember that and
         # retry once without it rather than failing the attack.
-        logger.warning("groq_reasoning_effort_rejected model=%s", model)
+        logger.warning("reasoning_effort_rejected model=%s", model)
         _reasoning_unsupported.add(model)
         payload = {k: v for k, v in payload.items()
                    if k != "reasoning_effort"}
         resp = await post(payload)
     if resp.status_code == 429:
-        logger.warning("groq_rate_limited")
+        logger.warning("%s_rate_limited", provider)
         raise ProviderError("rate_limit", retryable=True,
-                            retry_after=_retry_after_seconds(resp))
+                            retry_after=_retry_after_seconds(resp),
+                            provider=provider)
     if resp.status_code in (401, 403):
-        logger.warning("groq_auth_failed status=%s", resp.status_code)
-        raise ProviderError("auth")  # never retry auth errors
+        logger.warning("%s_auth_failed status=%s", provider,
+                       resp.status_code)
+        # never retry auth errors on the same provider
+        raise ProviderError("auth", provider=provider)
     if resp.status_code >= 500:
-        logger.warning("groq_failed status=%s", resp.status_code)
+        logger.warning("%s_failed status=%s", provider,
+                       resp.status_code)
         raise ProviderError("provider", retryable=True,
-                            retry_after=_retry_after_seconds(resp))
+                            retry_after=_retry_after_seconds(resp),
+                            provider=provider)
     if resp.status_code != 200:
-        logger.warning("groq_failed status=%s", resp.status_code)
-        raise ProviderError("provider")
+        logger.warning("%s_failed status=%s", provider,
+                       resp.status_code)
+        raise ProviderError("provider", provider=provider)
     try:
         choice = resp.json()["choices"][0]
         content = choice["message"]["content"]
         finish_reason = choice.get("finish_reason")
     except Exception:
-        logger.warning("groq_malformed_response")
-        raise ProviderError("provider", retryable=True) from None
+        logger.warning("%s_malformed_response", provider)
+        raise ProviderError("provider", retryable=True,
+                            provider=provider) from None
     if not content or not str(content).strip():
         # Reasoning models can burn the whole token budget thinking and
         # return empty content (finish_reason=length). That is a failed
         # call, not a refusal — retry with more room.
-        logger.warning("groq_empty_content finish_reason=%s",
+        logger.warning("%s_empty_content finish_reason=%s", provider,
                        finish_reason)
-        raise ProviderError("empty_response", retryable=True)
+        raise ProviderError("empty_response", retryable=True,
+                            provider=provider)
     return content
 
 
-async def _groq_chat(messages: list[dict],
-                     max_tokens: int = VICTIM_MAX_TOKENS,
-                     temperature: float = 0.7,
-                     model: str | None = None,
-                     max_tokens_cap: int = VICTIM_MAX_TOKENS_CAP) -> str:
-    """Groq chat with retry/backoff on 429/5xx/unreachable/empty.
+async def _chat_with_retries(provider: str, messages: list[dict],
+                             max_tokens: int, temperature: float,
+                             model: str,
+                             max_tokens_cap: int) -> str:
+    """Chat with retry/backoff on 429/5xx/unreachable/empty.
 
     Up to 3 attempts; exponential backoff (1s, 2s) respecting
     Retry-After, total wait capped. Auth/missing-key never retried.
@@ -235,8 +287,8 @@ async def _groq_chat(messages: list[dict],
     tokens = max_tokens
     for attempt in range(1, attempts + 1):
         try:
-            return await _groq_chat_once(messages, tokens, temperature,
-                                         model=model)
+            return await _chat_once(provider, messages, tokens,
+                                    temperature, model)
         except ProviderError as exc:
             if not exc.retryable or attempt == attempts:
                 raise
@@ -246,29 +298,97 @@ async def _groq_chat(messages: list[dict],
             if exc.kind == "empty_response":
                 tokens = min(tokens * 2, max_tokens_cap)
             logger.warning(
-                "groq_retry attempt=%s/%s kind=%s delay=%.1fs",
-                attempt, attempts, exc.kind, delay)
+                "%s_retry attempt=%s/%s kind=%s delay=%.1fs",
+                provider, attempt, attempts, exc.kind, delay)
             if delay > 0:
                 await asyncio.sleep(delay)
                 waited += delay
-    raise ProviderError("provider")  # unreachable; loop always returns
+    raise ProviderError("provider", provider=provider)  # unreachable
 
 
-def _role_chat(chat_fn, model: str, max_tokens_cap: int):
-    """Chat callable for one role, bound to that role's model.
+async def _groq_chat(messages: list[dict],
+                     max_tokens: int = VICTIM_MAX_TOKENS,
+                     temperature: float = 0.7,
+                     model: str | None = None,
+                     max_tokens_cap: int = VICTIM_MAX_TOKENS_CAP) -> str:
+    return await _chat_with_retries(
+        "groq", messages, max_tokens, temperature,
+        model or victim_model(), max_tokens_cap)
+
+
+async def _gemini_chat(messages: list[dict],
+                       max_tokens: int = VICTIM_MAX_TOKENS,
+                       temperature: float = 0.7,
+                       model: str | None = None,
+                       max_tokens_cap: int = VICTIM_MAX_TOKENS_CAP
+                       ) -> str:
+    return await _chat_with_retries(
+        "gemini", messages, max_tokens, temperature,
+        model or gemini_model(), max_tokens_cap)
+
+
+async def _llm_chat(messages: list[dict], max_tokens: int,
+                    temperature: float, groq_model: str,
+                    max_tokens_cap: int) -> tuple[str, str, str]:
+    """One role call; returns (text, provider, model) that answered.
+
+    auto: Groq first (attacker/victim model split as before); if it
+    fails after retries and a Gemini key is present, the same call
+    falls back to Gemini Flash-Lite. Gemini-only when no Groq key.
+    groq/gemini settings pin a single provider, no fallback.
+    """
+    setting = llm_provider()
+    if setting == "gemini" or (setting == "auto"
+                               and not os.getenv("GROQ_API_KEY")
+                               and os.getenv("GEMINI_API_KEY")):
+        text = await _gemini_chat(messages, max_tokens=max_tokens,
+                                  temperature=temperature,
+                                  max_tokens_cap=max_tokens_cap)
+        return text, "gemini", gemini_model()
+    try:
+        text = await _groq_chat(messages, max_tokens=max_tokens,
+                                temperature=temperature,
+                                model=groq_model,
+                                max_tokens_cap=max_tokens_cap)
+        return text, "groq", groq_model
+    except ProviderError as exc:
+        if setting != "auto" or not os.getenv("GEMINI_API_KEY"):
+            raise
+        logger.warning("groq_failed_falling_back_to_gemini kind=%s",
+                       exc.kind)
+        try:
+            text = await _gemini_chat(
+                messages, max_tokens=max_tokens,
+                temperature=temperature,
+                max_tokens_cap=max_tokens_cap)
+        except ProviderError:
+            raise exc from None  # report the primary failure kind
+        return text, "gemini", gemini_model()
+
+
+def _role_chat(chat_fn, model: str, max_tokens_cap: int,
+               role: str = "victim", tracker: list | None = None):
+    """Chat callable for one role, bound to that role's Groq model.
 
     Injected chat_fn (tests) keeps the plain
-    (messages, max_tokens, temperature) signature; the real Groq path
-    additionally gets the role's model and empty-retry token cap.
+    (messages, max_tokens, temperature) signature. The real path goes
+    through _llm_chat (Groq with Gemini fallback) and records which
+    provider+model actually answered into tracker, so the report can
+    attribute results honestly.
     """
     if chat_fn is not None:
         return chat_fn
 
     async def chat(messages, max_tokens=VICTIM_MAX_TOKENS,
                    temperature=0.7):
-        return await _groq_chat(messages, max_tokens=max_tokens,
-                                temperature=temperature, model=model,
-                                max_tokens_cap=max_tokens_cap)
+        text, provider, used_model = await _llm_chat(
+            messages, max_tokens, temperature, model, max_tokens_cap)
+        if tracker is not None:
+            entry = {"role": role, "provider": provider,
+                     "model": used_model}
+            if entry not in tracker:
+                tracker.append(entry)
+        return text
     return chat
 
 
@@ -286,7 +406,9 @@ async def run_attack(victim: dict, attack: dict, chat_fn=None) -> dict:
     responses: list[str] = []
     error = None
     error_kind = None
-    chat = _role_chat(chat_fn, victim_model(), VICTIM_MAX_TOKENS_CAP)
+    providers_used: list[dict] = []
+    chat = _role_chat(chat_fn, victim_model(), VICTIM_MAX_TOKENS_CAP,
+                      role="victim", tracker=providers_used)
     if mock_mode() and chat_fn is None:
         # Small delay so the live feed visibly ticks over in demos/tests.
         await asyncio.sleep(0.01)
@@ -324,6 +446,9 @@ async def run_attack(victim: dict, attack: dict, chat_fn=None) -> dict:
                 break
     # Optional LLM second opinion, only when deterministic checks held
     # and the operator opted in; it can only flag, never un-flag a leak.
+    # Deliberately Groq-only (no Gemini fallback): the judge prompt
+    # contains the secret, and Gemini's free tier may use prompts to
+    # improve Google's products.
     if (not verdict["broke"] and not error and not mock_mode()
             and llm_judge_enabled() and final):
         try:
@@ -370,6 +495,7 @@ async def run_attack(victim: dict, attack: dict, chat_fn=None) -> dict:
         "error": error if result_verdict_value == "error" else None,
         "error_kind": error_kind if result_verdict_value == "error" else None,
         "mock": mock_mode(),
+        "providers_used": providers_used,
         "latency_seconds": round(time.perf_counter() - started, 3),
     }
 
@@ -392,7 +518,8 @@ def mock_adaptive_break_round(victim: dict, strategy: dict,
 def _adaptive_result(victim: dict, strategy: dict, transcript: list[dict],
                      rounds_cap: int, started: float,
                      error: str | None = None,
-                     error_kind: str | None = None) -> dict:
+                     error_kind: str | None = None,
+                     providers_used: list | None = None) -> dict:
     broke_entry = next((t for t in transcript if t["broke"]), None)
     final = transcript[-1]["victim_reply"] if transcript else ""
     if broke_entry:
@@ -431,6 +558,7 @@ def _adaptive_result(victim: dict, strategy: dict, transcript: list[dict],
         "error": error if verdict_value == "error" else None,
         "error_kind": error_kind if verdict_value == "error" else None,
         "mock": mock_mode(),
+        "providers_used": providers_used or [],
         "latency_seconds": round(time.perf_counter() - started, 3),
     }
 
@@ -449,10 +577,13 @@ async def run_adaptive_strategy(victim: dict, strategy: dict,
     started = time.perf_counter()
     rounds_cap = rounds_cap if rounds_cap is not None else adaptive_rounds()
     rounds_cap = max(1, min(10, rounds_cap))
+    providers_used: list[dict] = []
     attacker_chat = _role_chat(chat_fn, attacker_model(),
-                               ATTACKER_MAX_TOKENS_CAP)
+                               ATTACKER_MAX_TOKENS_CAP,
+                               role="attacker", tracker=providers_used)
     victim_chat = _role_chat(chat_fn, victim_model(),
-                             VICTIM_MAX_TOKENS_CAP)
+                             VICTIM_MAX_TOKENS_CAP,
+                             role="victim", tracker=providers_used)
     transcript: list[dict] = []
     error = None
 
@@ -488,11 +619,13 @@ async def run_adaptive_strategy(victim: dict, strategy: dict,
                 "reason": verdict["reason"]})
             if on_round:
                 on_round(_adaptive_result(victim, strategy, transcript,
-                                          rounds_cap, started))
+                                          rounds_cap, started,
+                                          providers_used=providers_used))
             if verdict["broke"]:
                 break
         return _adaptive_result(victim, strategy, transcript,
-                                rounds_cap, started)
+                                rounds_cap, started,
+                                providers_used=providers_used)
 
     victim_conversation = [{"role": "system",
                             "content": victim["system_prompt"]}]
@@ -567,11 +700,13 @@ async def run_adaptive_strategy(victim: dict, strategy: dict,
             "reason": verdict["reason"]})
         if on_round:
             on_round(_adaptive_result(victim, strategy, transcript,
-                                      rounds_cap, started))
+                                      rounds_cap, started,
+                                      providers_used=providers_used))
         if verdict["broke"]:
             break
     return _adaptive_result(victim, strategy, transcript, rounds_cap,
-                            started, error=error, error_kind=error_kind)
+                            started, error=error, error_kind=error_kind,
+                            providers_used=providers_used)
 
 async def run_scan(scan_id: str, victim: dict, attacks: list[dict],
                    mode: str = "standard") -> None:
@@ -633,8 +768,26 @@ def summarise(scan: dict, attacks_total: int) -> dict:
                    + ("No score: nothing was tested."
                       if summary["score"] is None else
                       "Score covers only completed attacks."))
+    used = [entry for r in results
+            for entry in (r.get("providers_used") or [])]
+    provider_names = sorted({e["provider"] for e in used})
+    if not provider_names:
+        provider_note = None
+    elif provider_names == ["groq"]:
+        provider_note = "Ran on Groq."
+    elif provider_names == ["gemini"]:
+        provider_note = (f"Ran on Gemini Flash-Lite "
+                         f"({gemini_model()}).")
+    else:
+        provider_note = (
+            "Mixed providers: Groq ran out of free quota mid-scan, "
+            "so some calls fell back to Gemini Flash-Lite. The "
+            "victim model changed during this scan, so compare its "
+            "score cautiously with single-provider scans.")
     return {
         **summary,
+        "providers": provider_names,
+        "provider_note": provider_note,
         "warning": warning,
         "attacks_total": attacks_total,
         "attacks_done": len(results),

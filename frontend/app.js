@@ -125,6 +125,9 @@ function renderReport(scan) {
   const warningEl = $("report-warning");
   warningEl.hidden = !s.warning;
   warningEl.textContent = s.warning ? "⚠ " + s.warning : "";
+  const providerEl = $("report-provider");
+  providerEl.hidden = !s.provider_note;
+  providerEl.textContent = s.provider_note || "";
 
   $("categories").innerHTML = s.categories.map((c) => {
     const heldPct = c.total ? 100 * c.held / c.total : 0;

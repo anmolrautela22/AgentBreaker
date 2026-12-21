@@ -1,6 +1,6 @@
 # Render Blueprint: one free web service serving AgentBreaker (API + website).
 # Deploy: Render dashboard -> New -> Blueprint -> select this repo.
-# You will be prompted for GROQ_API_KEY (sync: false = never stored in git).
+# You will be prompted for API keys (sync: false = never stored in git).
 services:
   - type: web
     name: agentbreaker
@@ -14,6 +14,11 @@ services:
     envVars:
       - key: GROQ_API_KEY
         sync: false
+      # Optional free Gemini key: fallback when Groq quota runs out.
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: LLM_PROVIDER
+        value: auto
       - key: MOCK_AI
         value: "0"
       - key: GROQ_LLM_MODEL

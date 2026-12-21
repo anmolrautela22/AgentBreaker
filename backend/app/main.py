@@ -3,7 +3,7 @@
 Security basics from day one (lessons from MockMate's public deploy):
 unguessable UUID scan IDs, history scoped to a browser-generated
 visitor id, and a per-IP rate limit on scan creation because every
-scan spends Groq quota.
+scan spends LLM quota.
 """
 from __future__ import annotations
 
@@ -24,10 +24,11 @@ from pydantic import BaseModel
 from . import db
 from .adaptive import STRATEGIES, public_strategy
 from .attacks import ATTACKS, ATTACKS_BY_ID, CATEGORIES, public_attack
-from .engine import mock_mode, run_scan, summarise
+from .engine import (llm_provider, mock_mode, provider_configured,
+                     run_scan, summarise)
 from .victims import VICTIMS, public_victim
 
-VERSION = "0.2.2"
+VERSION = "0.3.0"
 logger = logging.getLogger("agentbreaker")
 logging.basicConfig(level=logging.INFO)
 
@@ -60,7 +61,7 @@ async def unhandled(_request: Request, exc: Exception):
 
 db.init_db()
 
-# --- per-IP scan rate limit (scans burn Groq quota) ---
+# --- per-IP scan rate limit (scans burn LLM quota) ---
 _scan_hits: dict[str, deque] = defaultdict(deque)
 
 
@@ -96,6 +97,8 @@ def health():
     except Exception:
         db_ok = False
     return {"status": "ok", "mock_ai": mock_mode(), "db_ok": db_ok,
+            "llm_provider": llm_provider(),
+            "gemini_fallback": bool(os.getenv("GEMINI_API_KEY")),
             "version": VERSION}
 
 
@@ -140,11 +143,12 @@ async def create_scan(body: ScanRequest, request: Request,
     if body.mode in ("standard", "both") and not selected:
         raise HTTPException(status_code=400,
                             detail="No attacks selected for this scan.")
-    if not mock_mode() and not os.getenv("GROQ_API_KEY"):
+    if not mock_mode() and not provider_configured():
         raise HTTPException(
             status_code=503,
-            detail="No GROQ_API_KEY is configured on the server, so real "
-                   "scans cannot run yet.")
+            detail="No LLM API key is configured on the server "
+                   "(GROQ_API_KEY or GEMINI_API_KEY), so real scans "
+                   "cannot run yet.")
 
     check_scan_rate_limit(request.client.host if request.client else "unknown")
     visitor_id = (x_visitor_id or "anonymous")[:64]
