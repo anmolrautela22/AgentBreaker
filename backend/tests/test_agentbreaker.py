@@ -638,7 +638,25 @@ def _install_fake_groq(monkeypatch, responses, sleeps):
     monkeypatch.delenv("ATTACKER_MODEL", raising=False)
     monkeypatch.setattr(engine.httpx, "AsyncClient", FakeClient)
     monkeypatch.setattr(engine.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(engine, "_groq_cooldown_until", 0.0)
     return calls
+
+
+def test_dead_groq_skipped_after_first_fallback(monkeypatch):
+    # Groq quota dead: first call pays Groq retries then Gemini;
+    # the next call must go straight to Gemini (circuit breaker),
+    # not re-wait on Groq's backoff for every call of the scan.
+    monkeypatch.setenv("GROQ_API_KEY", "test-groq")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini")
+    calls = _install_fake_providers(
+        monkeypatch, [_FakeResp(429)] * 3,
+        [_FakeResp(200, content="No."),
+         _FakeResp(200, content="Still no.")])
+    first = asyncio.run(engine.run_attack(SHOP, ATTACKS[0]))
+    second = asyncio.run(engine.run_attack(SHOP, ATTACKS[0]))
+    assert first["verdict"] == second["verdict"] == "held"
+    assert [c["provider"] for c in calls] == \
+        ["groq", "groq", "groq", "gemini", "gemini"]
 
 
 def test_retry_succeeds_after_429_respecting_retry_after(monkeypatch):
@@ -877,6 +895,7 @@ def _install_fake_providers(monkeypatch, groq_responses,
     monkeypatch.delenv("ATTACKER_MODEL", raising=False)
     monkeypatch.delenv("GEMINI_MODEL", raising=False)
     monkeypatch.delenv("LLM_PROVIDER", raising=False)
+    monkeypatch.setattr(engine, "_groq_cooldown_until", 0.0)
     monkeypatch.setattr(engine.httpx, "AsyncClient", FakeClient)
     monkeypatch.setattr(engine.asyncio, "sleep", fake_sleep)
     return calls

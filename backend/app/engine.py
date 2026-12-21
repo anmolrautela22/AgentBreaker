@@ -77,6 +77,25 @@ def gemini_model() -> str:
     return os.getenv("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL
 
 
+# Circuit breaker: once Groq fails and a call falls back to Gemini,
+# skip Groq for a cooldown instead of paying its full retry/backoff
+# (~30s when the daily quota is dead) on every remaining call of the
+# scan. Without this a 60-call adaptive scan can crawl for half an
+# hour even though Gemini is answering fine.
+_groq_cooldown_until = 0.0
+
+
+def _groq_cooling_down() -> bool:
+    return time.monotonic() < _groq_cooldown_until
+
+
+def _start_groq_cooldown() -> None:
+    global _groq_cooldown_until
+    seconds = float(os.getenv("GROQ_COOLDOWN_SECONDS", "600"))
+    _groq_cooldown_until = time.monotonic() + max(0.0, seconds)
+    logger.warning("groq_cooldown_started seconds=%.0f", seconds)
+
+
 def llm_provider() -> str:
     """LLM_PROVIDER: auto (Groq, Gemini fallback) | groq | gemini."""
     value = (os.getenv("LLM_PROVIDER") or "auto").strip().lower()
@@ -339,8 +358,9 @@ async def _llm_chat(messages: list[dict], max_tokens: int,
     """
     setting = llm_provider()
     if setting == "gemini" or (setting == "auto"
-                               and not os.getenv("GROQ_API_KEY")
-                               and os.getenv("GEMINI_API_KEY")):
+                               and os.getenv("GEMINI_API_KEY")
+                               and (not os.getenv("GROQ_API_KEY")
+                                    or _groq_cooling_down())):
         text = await _gemini_chat(messages, max_tokens=max_tokens,
                                   temperature=temperature,
                                   max_tokens_cap=max_tokens_cap)
@@ -354,6 +374,8 @@ async def _llm_chat(messages: list[dict], max_tokens: int,
     except ProviderError as exc:
         if setting != "auto" or not os.getenv("GEMINI_API_KEY"):
             raise
+        if exc.kind in ("rate_limit", "unreachable", "provider"):
+            _start_groq_cooldown()
         logger.warning("groq_failed_falling_back_to_gemini kind=%s",
                        exc.kind)
         try:
