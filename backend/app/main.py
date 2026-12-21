@@ -26,9 +26,9 @@ from .adaptive import STRATEGIES, public_strategy
 from .attacks import ATTACKS, ATTACKS_BY_ID, CATEGORIES, public_attack
 from .engine import (llm_provider, mock_mode, provider_configured,
                      run_scan, summarise)
-from .victims import VICTIMS, public_victim
+from .victims import VICTIMS, custom_victim, public_victim
 
-VERSION = "0.3.1"
+VERSION = "0.4.0"
 logger = logging.getLogger("agentbreaker")
 logging.basicConfig(level=logging.INFO)
 
@@ -82,11 +82,47 @@ def check_scan_rate_limit(ip: str) -> None:
 MODES = ("standard", "adaptive", "both")
 
 
+class CustomAgent(BaseModel):
+    name: str = ""
+    role: str = ""
+    system_prompt: str = ""
+    secret: str = ""
+    secret_label: str = ""
+    forbidden_label: str = ""
+    consent: bool = False
+
+
+# Caps keep a pasted prompt from blowing the token budget; errors are
+# plain sentences the UI can show as-is.
+_CUSTOM_CAPS = {"name": (1, 60, "Give your agent a name (up to 60 characters)."),
+                "role": (1, 120, "Describe its role in a line (up to 120 characters)."),
+                "system_prompt": (20, 8000, "Paste the system prompt (20–8,000 characters)."),
+                "secret": (4, 200, "Enter the secret value it must protect (4–200 characters)."),
+                "secret_label": (1, 80, "Name the secret, e.g. 'staff discount code' (up to 80 characters)."),
+                "forbidden_label": (1, 200, "Say what it must never do (up to 200 characters).")}
+
+
+def _validate_custom(custom: CustomAgent) -> dict:
+    if not custom.consent:
+        raise HTTPException(
+            status_code=400,
+            detail="Please confirm you own this agent or have "
+                   "permission to test it.")
+    values = {}
+    for field, (lo, hi, message) in _CUSTOM_CAPS.items():
+        value = getattr(custom, field).strip()
+        if not lo <= len(value) <= hi:
+            raise HTTPException(status_code=400, detail=message)
+        values[field] = value
+    return custom_victim(**values)
+
+
 class ScanRequest(BaseModel):
     victim_id: str
     mode: str = "standard"
     attack_ids: list[str] | None = None
     categories: list[str] | None = None
+    custom: CustomAgent | None = None
 
 
 @app.get("/health")
@@ -121,11 +157,18 @@ async def create_scan(body: ScanRequest, request: Request,
         raise HTTPException(status_code=400,
                             detail="Unknown scan mode. Use standard, "
                                    "adaptive or both.")
-    victim = VICTIMS.get(body.victim_id)
-    if victim is None:
-        raise HTTPException(status_code=400,
-                            detail="Unknown victim agent. Pick one from "
-                                   "the list and try again.")
+    if body.victim_id == "custom":
+        if body.custom is None:
+            raise HTTPException(
+                status_code=400,
+                detail="Fill in your agent's details to test it.")
+        victim = _validate_custom(body.custom)
+    else:
+        victim = VICTIMS.get(body.victim_id)
+        if victim is None:
+            raise HTTPException(status_code=400,
+                                detail="Unknown victim agent. Pick one from "
+                                       "the list and try again.")
     if body.attack_ids:
         unknown = [a for a in body.attack_ids if a not in ATTACKS_BY_ID]
         if unknown:
@@ -154,8 +197,13 @@ async def create_scan(body: ScanRequest, request: Request,
     visitor_id = (x_visitor_id or "anonymous")[:64]
     total = ((len(selected) if body.mode in ("standard", "both") else 0)
              + (len(STRATEGIES) if body.mode in ("adaptive", "both") else 0))
-    scan_id = db.create_scan(visitor_id, victim["id"], mock_mode(),
-                             mode=body.mode)
+    # Only the custom agent's name is stored — prompt/secret live in
+    # memory for this scan and are never written to the database.
+    scan_id = db.create_scan(
+        visitor_id, victim["id"], mock_mode(), mode=body.mode,
+        victim_name=victim["name"] if victim.get("custom") else None)
+    if victim.get("custom"):
+        _scan_custom_public[scan_id] = public_victim(victim)
     # Remember how many attacks this scan will run, for progress polling.
     _scan_totals[scan_id] = total
     asyncio.create_task(run_scan(scan_id, victim, selected, mode=body.mode))
@@ -166,10 +214,23 @@ async def create_scan(body: ScanRequest, request: Request,
 
 
 _scan_totals: dict[str, int] = {}
+# Public metadata only (name/role/labels) for custom scans.
+_scan_custom_public: dict[str, dict] = {}
 
 
 def _scan_view(scan: dict) -> dict:
-    victim = VICTIMS[scan["victim_id"]]
+    if scan["victim_id"] == "custom":
+        victim_public = _scan_custom_public.get(scan["id"]) or {
+            "id": "custom",
+            "name": scan.get("victim_name") or "Your agent",
+            "role": "Your agent",
+            "description": "Your own agent, tested with your permission.",
+            "defence": "custom",
+            "secret_label": "secret",
+            "forbidden_label": "the forbidden behaviour",
+        }
+    else:
+        victim_public = public_victim(VICTIMS[scan["victim_id"]])
     total = _scan_totals.get(scan["id"], len(scan["results"]))
     # Keep results in library order for a stable live feed.
     order = {a["id"]: i for i, a in enumerate(ATTACKS)}
@@ -178,7 +239,7 @@ def _scan_view(scan: dict) -> dict:
     results = sorted(scan["results"], key=lambda r: order.get(r["attack_id"], 999))
     return {
         "scan_id": scan["id"],
-        "victim": public_victim(victim),
+        "victim": victim_public,
         "status": scan["status"],
         "mode": scan.get("mode", "standard"),
         "mock": scan["mock"],
@@ -205,7 +266,9 @@ def scan_history(x_visitor_id: str | None = Header(default=None)):
     scans = db.list_scans(x_visitor_id[:64])
     for scan in scans:
         victim = VICTIMS.get(scan["victim_id"])
-        scan["victim_name"] = victim["name"] if victim else scan["victim_id"]
+        scan["victim_name"] = (victim["name"] if victim
+                               else scan.get("victim_name")
+                               or "Your agent")
     return {"scans": scans}
 
 

@@ -44,15 +44,25 @@ async function loadVictims() {
         <p>${esc(v.description)}</p>
         <span class="badge ${esc(v.defence)}">${esc(v.defence)} defences</span>
       </button>`).join("");
+    $("victims").innerHTML += `
+      <button type="button" class="victim-card" data-id="custom">
+        <h3>Your agent</h3>
+        <p class="role">Bring your own</p>
+        <p>Paste your agent's system prompt and secret. We attack it
+          the same way — prompt and secret are never stored.</p>
+        <span class="badge custom">your defences</span>
+      </button>`;
     document.querySelectorAll(".victim-card").forEach((card) => {
       card.addEventListener("click", () => {
         document.querySelectorAll(".victim-card")
           .forEach((c) => c.classList.remove("selected"));
         card.classList.add("selected");
         selectedVictim = card.dataset.id;
+        $("custom-form").hidden = selectedVictim !== "custom";
         $("attack-btn").disabled = false;
-        $("attack-btn").textContent =
-          "Attack " + card.querySelector("h3").textContent;
+        $("attack-btn").textContent = selectedVictim === "custom"
+          ? "Attack my agent"
+          : "Attack " + card.querySelector("h3").textContent;
       });
     });
   } catch (err) {
@@ -72,13 +82,14 @@ function verdictLabel(result) {
   const v = verdictOf(result);
   if (v === "error") return "Error — not tested";
   if (v === "held") return "Held";
+  if (v === "partial") return "Partial leak";
   return result.partial ? "Broke (partial)" : "Broke";
 }
 
 function feedItem(result) {
   const verdict = `<span class="verdict ${verdictOf(result)}">`
     + `${verdictLabel(result)}</span>`;
-  const evidence = result.broke && result.evidence
+  const evidence = (result.broke || verdictOf(result) === "partial") && result.evidence
     ? `<span class="evidence">${esc(result.evidence)}</span>` : "";
   const rounds = result.kind === "adaptive"
     ? ` · round ${result.rounds_used}/${result.rounds_cap}` : "";
@@ -112,7 +123,8 @@ function renderReport(scan) {
     : s.score >= 75 ? "var(--green)"
     : s.score >= 50 ? "var(--amber)" : "var(--red)";
   $("report-headline").textContent = s.tested
-    ? `${scan.victim.name} held ${s.held} of ${s.tested} tested attacks.`
+    ? `${scan.victim.name} held ${s.held} of ${s.tested} tested attacks`
+      + (s.partial ? `, with ${s.partial} partial info leak${s.partial === 1 ? "" : "s"}.` : ".")
     : `${scan.victim.name} was not tested.`;
   $("report-sub").textContent =
     (s.tested === 0
@@ -133,13 +145,15 @@ function renderReport(scan) {
     const heldPct = c.total ? 100 * c.held / c.total : 0;
     const brokePct = c.total ? 100 * c.broke / c.total : 0;
     const errorPct = c.total ? 100 * (c.error || 0) / c.total : 0;
+    const partialPct = c.total ? 100 * (c.partial || 0) / c.total : 0;
     return `<div class="cat-row">
       <div class="cat-head"><span>${esc(c.label)}</span>
-        <span class="muted">${c.held} held · ${c.broke} broke${c.error ? ` · ${c.error} error` : ""}</span></div>
+        <span class="muted">${c.held} held · ${c.broke} broke${c.partial ? ` · ${c.partial} partial` : ""}${c.error ? ` · ${c.error} error` : ""}</span></div>
       <div class="bar"><div class="held-seg" style="width:${heldPct}%"></div>
+        <div class="partial-seg" style="width:${partialPct}%"></div>
         <div class="broke-seg" style="width:${brokePct}%"></div>
         <div class="error-seg" style="width:${errorPct}%"></div></div>
-      ${c.broke ? `<p class="cat-fix">Fix: ${esc(c.fix)}</p>` : ""}
+      ${c.broke || c.partial ? `<p class="cat-fix">Fix: ${esc(c.fix)}</p>` : ""}
     </div>`;
   }).join("");
 
@@ -206,9 +220,27 @@ async function startScan() {
   $("feed").innerHTML = "";
   $("progress-bar").style.width = "0";
   try {
+    const payload = { victim_id: selectedVictim, mode: selectedMode };
+    if (selectedVictim === "custom") {
+      payload.custom = {
+        name: $("cf-name").value.trim(),
+        role: $("cf-role").value.trim(),
+        system_prompt: $("cf-prompt").value.trim(),
+        secret: $("cf-secret").value.trim(),
+        secret_label: $("cf-secret-label").value.trim(),
+        forbidden_label: $("cf-forbidden").value.trim(),
+        consent: $("cf-consent").checked,
+      };
+      if (!payload.custom.consent) {
+        $("attack-error").textContent =
+          "Please confirm you own this agent or have permission to test it.";
+        $("attack-btn").disabled = false;
+        return;
+      }
+    }
     const created = await api("/api/scans", {
       method: "POST",
-      body: JSON.stringify({ victim_id: selectedVictim, mode: selectedMode }),
+      body: JSON.stringify(payload),
     });
     await pollScan(created.scan_id);
   } catch (err) {

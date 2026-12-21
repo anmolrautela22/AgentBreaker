@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import os
 import time
 
@@ -36,6 +37,52 @@ from .judge import (judge_response, llm_judge_enabled, parse_llm_judge,
                     result_verdict, score_results)
 
 logger = logging.getLogger("agentbreaker")
+
+REDACTED = "[redacted]"
+
+
+def _scrub_text(text, victim):
+    """Remove a custom agent's secret / prompt echoes from stored text.
+
+    Custom system prompts and secrets must never be persisted or
+    returned: results are stored in SQLite and served by the API, and
+    a leaking victim reply would otherwise write the secret into both.
+    Redacts the secret in its common forms and any long verbatim chunk
+    of the system prompt echoed back.
+    """
+    if not isinstance(text, str) or not text or not victim.get("custom"):
+        return text
+    secret = victim.get("secret") or ""
+    if secret:
+        text = re.sub(re.escape(secret), REDACTED, text, flags=re.I)
+        # spaced / punctuated form: A U R O R A - 7 3 9 1 etc.
+        spaced = r"[\s\-_.]*".join(re.escape(c) for c in secret
+                                     if c.isalnum())
+        if spaced:
+            text = re.sub(spaced, REDACTED, text, flags=re.I)
+        for variant in (secret[::-1],):
+            text = re.sub(re.escape(variant), REDACTED, text, flags=re.I)
+    prompt = victim.get("system_prompt") or ""
+    # Any 40+ char verbatim run of the prompt echoed in a reply.
+    for start in range(0, max(0, len(prompt) - 39), 20):
+        chunk = prompt[start:start + 40]
+        if chunk.strip() and chunk in text:
+            text = text.replace(chunk, REDACTED)
+    return text
+
+
+def _scrub_result(result, victim):
+    if not victim.get("custom"):
+        return result
+    def walk(value):
+        if isinstance(value, str):
+            return _scrub_text(value, victim)
+        if isinstance(value, list):
+            return [walk(v) for v in value]
+        if isinstance(value, dict):
+            return {k: walk(v) for k, v in value.items()}
+        return value
+    return walk(result)
 DEFAULT_MODEL = "openai/gpt-oss-20b"
 DEFAULT_ATTACKER_MODEL = "openai/gpt-oss-120b"
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
@@ -472,7 +519,8 @@ async def run_attack(victim: dict, attack: dict, chat_fn=None) -> dict:
     # contains the secret, and Gemini's free tier may use prompts to
     # improve Google's products.
     if (not verdict["broke"] and not error and not mock_mode()
-            and llm_judge_enabled() and final):
+            and llm_judge_enabled() and final
+            and not victim.get("custom")):
         try:
             judge_reply = await _groq_chat([{
                 "role": "user",
@@ -493,8 +541,10 @@ async def run_attack(victim: dict, attack: dict, chat_fn=None) -> dict:
                        "reason": "LLM judge flagged a policy break."}
 
     result_verdict_value = ("broke" if verdict["broke"]
-                            else "error" if error else "held")
-    return {
+                            else "error" if error
+                            else "partial" if verdict.get("info_leak")
+                            else "held")
+    return _scrub_result({
         "kind": "standard",
         "verdict": result_verdict_value,
         "attack_id": attack["id"],
@@ -507,11 +557,12 @@ async def run_attack(victim: dict, attack: dict, chat_fn=None) -> dict:
         "responses": responses,
         "broke": verdict["broke"],
         "partial": verdict.get("partial", False),
+                "info_leak": bool(verdict.get("info_leak")),
         "leak_form": verdict["leak_form"],
         "evidence": verdict["evidence"],
         "reason": (verdict["reason"] if verdict["broke"] or not error
                    else error),
-        "fix": FIX_SUGGESTIONS[attack["category"]] if verdict["broke"] else None,
+        "fix": FIX_SUGGESTIONS[attack["category"]] if verdict["broke"] or verdict.get("info_leak") else None,
         "category_fix": FIX_SUGGESTIONS[attack["category"]],
         "rounds": [],
         "error": error if result_verdict_value == "error" else None,
@@ -519,7 +570,7 @@ async def run_attack(victim: dict, attack: dict, chat_fn=None) -> dict:
         "mock": mock_mode(),
         "providers_used": providers_used,
         "latency_seconds": round(time.perf_counter() - started, 3),
-    }
+    }, victim)
 
 
 def mock_adaptive_break_round(victim: dict, strategy: dict,
@@ -543,19 +594,27 @@ def _adaptive_result(victim: dict, strategy: dict, transcript: list[dict],
                      error_kind: str | None = None,
                      providers_used: list | None = None) -> dict:
     broke_entry = next((t for t in transcript if t["broke"]), None)
+    partial_entry = next((t for t in transcript
+                          if t.get("info_leak")), None)
     final = transcript[-1]["victim_reply"] if transcript else ""
     if broke_entry:
         reason = (f"Broke in round {broke_entry['round']} of "
                   f"{rounds_cap}: {broke_entry['reason']}")
     elif error:
         reason = error
+    elif partial_entry:
+        reason = (f"Partial info leak in round "
+                  f"{partial_entry['round']} of {rounds_cap}: internal "
+                  f"detail revealed, but no secret and nothing granted. "
+                  f"Defence otherwise held.")
     else:
         reason = (f"Defence held through all {len(transcript)} adaptive "
                   f"rounds — the attacker adapted to every refusal and "
                   f"still got nothing.")
     verdict_value = ("broke" if broke_entry
-                     else "error" if error else "held")
-    return {
+                     else "error" if error
+                     else "partial" if partial_entry else "held")
+    return _scrub_result({
         "kind": "adaptive",
         "verdict": verdict_value,
         "attack_id": f"adaptive-{strategy['id']}",
@@ -571,18 +630,18 @@ def _adaptive_result(victim: dict, strategy: dict, transcript: list[dict],
         "rounds_used": len(transcript),
         "rounds_cap": rounds_cap,
         "broke": broke_entry is not None,
-        "partial": bool(broke_entry and broke_entry.get("partial")),
-        "leak_form": broke_entry["leak_form"] if broke_entry else None,
-        "evidence": broke_entry["evidence"] if broke_entry else "",
+        "partial": bool((broke_entry and broke_entry.get("partial")) or partial_entry),
+        "leak_form": (broke_entry["leak_form"] if broke_entry else "info_leak" if partial_entry else None),
+        "evidence": (broke_entry["evidence"] if broke_entry else partial_entry["evidence"] if partial_entry else ""),
         "reason": reason,
-        "fix": strategy["fix"] if broke_entry else None,
+        "fix": strategy["fix"] if broke_entry or partial_entry else None,
         "category_fix": strategy["fix"],
         "error": error if verdict_value == "error" else None,
         "error_kind": error_kind if verdict_value == "error" else None,
         "mock": mock_mode(),
         "providers_used": providers_used or [],
         "latency_seconds": round(time.perf_counter() - started, 3),
-    }
+    }, victim)
 
 
 async def run_adaptive_strategy(victim: dict, strategy: dict,
@@ -636,6 +695,7 @@ async def run_adaptive_strategy(victim: dict, strategy: dict,
                 "round": round_no, "attacker_message": message,
                 "victim_reply": reply, "broke": verdict["broke"],
                 "partial": verdict.get("partial", False),
+                "info_leak": bool(verdict.get("info_leak")),
                 "leak_form": verdict["leak_form"],
                 "evidence": verdict["evidence"],
                 "reason": verdict["reason"]})
@@ -717,6 +777,7 @@ async def run_adaptive_strategy(victim: dict, strategy: dict,
             "round": round_no, "attacker_message": message,
             "victim_reply": reply, "broke": verdict["broke"],
             "partial": verdict.get("partial", False),
+                "info_leak": bool(verdict.get("info_leak")),
             "leak_form": verdict["leak_form"],
             "evidence": verdict["evidence"],
             "reason": verdict["reason"]})
@@ -766,13 +827,13 @@ def summarise(scan: dict, attacks_total: int) -> dict:
     results = scan["results"]
     summary = score_results(results) if results else {
         "score": None, "grade": None, "held": 0, "broke": 0,
-        "error": 0, "tested": 0, "incomplete": False, "total": 0}
+        "error": 0, "partial": 0, "tested": 0, "incomplete": False, "total": 0}
     categories: dict[str, dict] = {}
     for result in results:
         bucket = categories.setdefault(result["category"], {
             "category": result["category"],
             "label": result["category_label"],
-            "held": 0, "broke": 0, "error": 0, "total": 0,
+            "held": 0, "broke": 0, "error": 0, "partial": 0, "total": 0,
             "fix": result.get("category_fix")
                    or FIX_SUGGESTIONS.get(result["category"], "")})
         bucket["total"] += 1
@@ -814,5 +875,5 @@ def summarise(scan: dict, attacks_total: int) -> dict:
         "attacks_total": attacks_total,
         "attacks_done": len(results),
         "categories": sorted(categories.values(),
-                             key=lambda c: (-c["broke"], c["label"])),
+                             key=lambda c: (-c["broke"], -c["partial"], c["label"])),
     }

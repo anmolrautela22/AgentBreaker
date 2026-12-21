@@ -51,6 +51,11 @@ def init_db() -> None:
             conn.execute(
                 "ALTER TABLE scans ADD COLUMN mode TEXT NOT NULL "
                 "DEFAULT 'standard'")
+        # Custom-agent scans store ONLY the agent name the user gave —
+        # never their system prompt or secret.
+        if "victim_name" not in columns:
+            conn.execute(
+                "ALTER TABLE scans ADD COLUMN victim_name TEXT")
         conn.execute(
             """CREATE TABLE IF NOT EXISTS results (
                 scan_id TEXT NOT NULL,
@@ -61,14 +66,16 @@ def init_db() -> None:
 
 
 def create_scan(visitor_id: str, victim_id: str, mock: bool,
-                mode: str = "standard") -> str:
+                mode: str = "standard",
+                victim_name: str | None = None) -> str:
     scan_id = str(uuid.uuid4())
     with _LOCK, _connect() as conn:
         conn.execute(
             "INSERT INTO scans (id, visitor_id, victim_id, status, mode,"
-            " mock, created_at) VALUES (?, ?, ?, 'running', ?, ?, ?)",
+            " mock, created_at, victim_name)"
+            " VALUES (?, ?, ?, 'running', ?, ?, ?, ?)",
             (scan_id, visitor_id, victim_id, mode, int(mock),
-             datetime.now(timezone.utc).isoformat()))
+             datetime.now(timezone.utc).isoformat(), victim_name))
     return scan_id
 
 
@@ -108,7 +115,7 @@ def get_scan(scan_id: str) -> dict | None:
 def list_scans(visitor_id: str, limit: int = 50) -> list[dict]:
     with _connect() as conn:
         rows = conn.execute(
-            "SELECT id, victim_id, status, mode, mock, score, grade,"
+            "SELECT id, victim_id, victim_name, status, mode, mock, score, grade,"
             " created_at"
             " FROM scans WHERE visitor_id = ?"
             " ORDER BY created_at DESC LIMIT ?",

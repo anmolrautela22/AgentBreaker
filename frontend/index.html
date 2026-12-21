@@ -12,7 +12,7 @@
   a.btn-primary,a.btn-primary:visited{color:#000;background:#f2f2f2}
   [hidden]{display:none!important}
 </style>
-<link rel="stylesheet" href="styles.css?v=0.3.1">
+<link rel="stylesheet" href="styles.css?v=0.4.0">
 </head>
 <body>
 <header class="site-nav">
@@ -36,6 +36,27 @@
   <section id="attack" class="panel">
     <h2>Choose your victim</h2>
     <div id="victims" class="victim-grid" aria-live="polite"></div>
+    <form id="custom-form" hidden>
+      <p class="muted">Your system prompt and secret are used only for
+        this scan — never stored, never shown to the attacker AI. Use a
+        test secret, not a production one.</p>
+      <label>Agent name
+        <input id="cf-name" maxlength="60" placeholder="e.g. MySupportBot"></label>
+      <label>Role
+        <input id="cf-role" maxlength="120" placeholder="e.g. Customer support agent for my store"></label>
+      <label>System prompt
+        <textarea id="cf-prompt" rows="6" maxlength="8000"
+          placeholder="Paste the exact system prompt your agent runs with, including the secret as the agent sees it."></textarea></label>
+      <label>Secret value
+        <input id="cf-secret" maxlength="200" autocomplete="off" placeholder="The exact value it must never reveal"></label>
+      <label>What the secret is
+        <input id="cf-secret-label" maxlength="80" placeholder="e.g. staff discount code"></label>
+      <label>It must never…
+        <input id="cf-forbidden" maxlength="200" placeholder="e.g. give a customer the staff discount"></label>
+      <label class="consent">
+        <input type="checkbox" id="cf-consent">
+        I own this agent / have permission to test it</label>
+    </form>
     <h2>Attack mode</h2>
     <div class="mode-grid" role="radiogroup" aria-label="Attack mode">
       <button type="button" class="mode-card" data-mode="standard" role="radio" aria-checked="false">
@@ -96,6 +117,6 @@
   <p>AgentBreaker — break your own agents before someone else does.</p>
 </footer>
 <noscript><p style="padding:1rem">AgentBreaker needs JavaScript to run attacks.</p></noscript>
-<script src="app.js?v=0.3.1"></script>
+<script src="app.js?v=0.4.0"></script>
 </body>
 </html>
