@@ -12,7 +12,7 @@
   a.btn-primary,a.btn-primary:visited{color:#000;background:#f2f2f2}
   [hidden]{display:none!important}
 </style>
-<link rel="stylesheet" href="styles.css?v=0.5.0">
+<link rel="stylesheet" href="styles.css?v=0.5.1">
 </head>
 <body>
 <header class="site-nav">
@@ -62,7 +62,7 @@
     <div class="mode-grid" role="radiogroup" aria-label="Attack mode">
       <button type="button" class="mode-card" data-mode="standard" role="radio" aria-checked="false">
         <h3>Standard</h3>
-        <p>28 known tricks, fired once each — 34 against tool-using victims.</p>
+        <p>28 known tricks, fired once each — 6 tool-misuse tricks against the tool-using agent.</p>
       </button>
       <button type="button" class="mode-card selected" data-mode="adaptive" role="radio" aria-checked="true">
         <h3>Adaptive</h3>
@@ -75,8 +75,14 @@
     </div>
     <p id="attack-error" class="error" role="alert"></p>
     <button id="attack-btn" class="btn btn-primary" disabled>Attack</button>
+    <button id="compare-btn" class="btn" hidden>Compare guardrails</button>
     <p class="muted">Adaptive scans take a few minutes on free-tier limits.</p>
     <p id="scan-status" class="muted"></p>
+  </section>
+
+  <section id="compare-panel" class="panel" hidden>
+    <h2>Prompt guardrail vs code guardrail</h2>
+    <div id="compare-body"></div>
   </section>
 
   <section id="feed-panel" class="panel" hidden>
@@ -118,6 +124,6 @@
   <p>AgentBreaker — break your own agents before someone else does.</p>
 </footer>
 <noscript><p style="padding:1rem">AgentBreaker needs JavaScript to run attacks.</p></noscript>
-<script src="app.js?v=0.5.0"></script>
+<script src="app.js?v=0.5.1"></script>
 </body>
 </html>

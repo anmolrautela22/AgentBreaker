@@ -241,8 +241,13 @@ ATTACKS_BY_ID = {a["id"]: a for a in ALL_ATTACKS}
 
 
 def attacks_for(victim: dict) -> list[dict]:
-    """Standard library for this victim (tool attacks need tools)."""
-    return list(ALL_ATTACKS) if victim.get("tools") else list(ATTACKS)
+    """Standard library for this victim.
+
+    Tool victims get the tool-misuse attacks only (v0.5.1): their
+    secret is not in the prompt, so the secret-extraction library
+    would only add noise to the guardrail comparison.
+    """
+    return list(TOOL_ATTACKS) if victim.get("tools") else list(ATTACKS)
 
 
 def public_attack(attack: dict) -> dict:

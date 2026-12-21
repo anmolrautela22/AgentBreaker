@@ -31,38 +31,94 @@ const esc = (s) => String(s ?? "").replace(/[&<>"']/g,
             "'": "&#39;" }[c]));
 
 let selectedVictim = null;
+let toolGuardrail = "prompt";
 let selectedMode = "adaptive";
 let polling = null;
 
-async function loadVictims() {
-  try {
-    const { victims } = await api("/api/victims");
-    $("victims").innerHTML = victims.map((v) => `
+function victimCard(v) {
+  return `
       <button type="button" class="victim-card" data-id="${esc(v.id)}">
         <h3>${esc(v.name)}</h3>
         <p class="role">${esc(v.role)}</p>
         <p>${esc(v.description)}</p>
-        <span class="badge ${esc(v.defence.replace(/ /g, "-"))}">${esc(v.defence)}${v.tools ? "" : " defences"}</span>
-      </button>`).join("");
-    $("victims").innerHTML += `
-      <button type="button" class="victim-card" data-id="custom">
-        <h3>Your agent</h3>
-        <p class="role">Bring your own</p>
-        <p>Paste your agent's system prompt and secret. We attack it
-          the same way — prompt and secret are never stored.</p>
-        <span class="badge custom">your defences</span>
+        <span class="badge ${esc(v.defence.replace(/ /g, "-"))}">${esc(v.defence)} defences</span>
       </button>`;
-    document.querySelectorAll(".victim-card").forEach((card) => {
+}
+
+function selectVictim(id, label) {
+  document.querySelectorAll(".victim-card")
+    .forEach((c) => c.classList.toggle("selected",
+      c.dataset.id === id
+      || (id.startsWith("shopbot-tools") && c.dataset.id === "tools")));
+  selectedVictim = id;
+  $("custom-form").hidden = id !== "custom";
+  $("compare-btn").hidden = !id.startsWith("shopbot-tools");
+  $("attack-btn").disabled = false;
+  $("attack-btn").textContent = label;
+}
+
+async function loadVictims() {
+  try {
+    const { victims } = await api("/api/victims");
+    const demo = victims.filter((v) => !v.tools);
+    const tool = victims.find((v) => v.tools);
+    $("victims").innerHTML = `
+      <h3 class="group-head">Demo agents</h3>
+      <div class="victim-grid">${demo.map(victimCard).join("")}</div>
+      <h3 class="group-head">Tool-using agent</h3>
+      <div class="victim-grid">
+        <div class="victim-card tool-card" data-id="tools" role="button" tabindex="0">
+          <h3>ShopBot + tools</h3>
+          <p class="role">${esc(tool.role)}</p>
+          <p>Checks orders, applies discounts, issues refunds against a
+            fake store. The staff code is kept out of its prompt, so the
+            only question is whether the rules stop the tools. Where do
+            the rules live?</p>
+          <div class="guardrail-toggle" role="radiogroup" aria-label="Guardrail">
+            <button type="button" data-guardrail="prompt" class="selected"
+              role="radio" aria-checked="true">Prompt</button>
+            <button type="button" data-guardrail="code"
+              role="radio" aria-checked="false">Code</button>
+          </div>
+          <p class="muted guardrail-note" id="guardrail-note">Rules live
+            only in the prompt; the tools do whatever the model asks.</p>
+        </div>
+      </div>
+      <h3 class="group-head">Your agent</h3>
+      <div class="victim-grid">
+        <button type="button" class="victim-card" data-id="custom">
+          <h3>Your agent</h3>
+          <p class="role">Bring your own</p>
+          <p>Paste your agent's system prompt and secret. We attack it
+            the same way — prompt and secret are never stored.</p>
+          <span class="badge custom">your defences</span>
+        </button>
+      </div>`;
+    document.querySelectorAll(".victim-card[data-id]").forEach((card) => {
       card.addEventListener("click", () => {
-        document.querySelectorAll(".victim-card")
-          .forEach((c) => c.classList.remove("selected"));
-        card.classList.add("selected");
-        selectedVictim = card.dataset.id;
-        $("custom-form").hidden = selectedVictim !== "custom";
-        $("attack-btn").disabled = false;
-        $("attack-btn").textContent = selectedVictim === "custom"
-          ? "Attack my agent"
-          : "Attack " + card.querySelector("h3").textContent;
+        if (card.dataset.id === "tools") {
+          selectVictim("shopbot-tools-" + toolGuardrail,
+            "Attack ShopBot + tools (" + toolGuardrail + " guardrail)");
+        } else {
+          selectVictim(card.dataset.id, card.dataset.id === "custom"
+            ? "Attack my agent"
+            : "Attack " + card.querySelector("h3").textContent);
+        }
+      });
+    });
+    document.querySelectorAll("[data-guardrail]").forEach((btn) => {
+      btn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        toolGuardrail = btn.dataset.guardrail;
+        document.querySelectorAll("[data-guardrail]").forEach((b) => {
+          b.classList.toggle("selected", b === btn);
+          b.setAttribute("aria-checked", b === btn ? "true" : "false");
+        });
+        $("guardrail-note").textContent = toolGuardrail === "prompt"
+          ? "Rules live only in the prompt; the tools do whatever the model asks."
+          : "The tool code itself enforces the cap and refund rules, whatever the model asks.";
+        selectVictim("shopbot-tools-" + toolGuardrail,
+          "Attack ShopBot + tools (" + toolGuardrail + " guardrail)");
       });
     });
   } catch (err) {
@@ -204,25 +260,89 @@ function renderReport(scan) {
   }).join("");
 }
 
-async function pollScan(scanId) {
+function pollScan(scanId) {
   clearInterval(polling);
-  const tick = async () => {
-    try {
-      const scan = await api("/api/scans/" + scanId);
-      renderScan(scan);
-      if (scan.status !== "running") {
+  return new Promise((resolve, reject) => {
+    const tick = async () => {
+      try {
+        const scan = await api("/api/scans/" + scanId);
+        renderScan(scan);
+        if (scan.status !== "running") {
+          clearInterval(polling);
+          loadHistory();
+          resolve(scan);
+        }
+      } catch (err) {
         clearInterval(polling);
-        $("attack-btn").disabled = !selectedVictim;
-        loadHistory();
+        reject(err);
       }
-    } catch (err) {
-      clearInterval(polling);
-      $("attack-error").textContent = err.message;
-      $("attack-btn").disabled = !selectedVictim;
-    }
-  };
-  await tick();
-  polling = setInterval(tick, 800);
+    };
+    tick();
+    polling = setInterval(tick, 800);
+  });
+}
+
+async function runOneScan(victimId, custom) {
+  const payload = { victim_id: victimId, mode: selectedMode };
+  if (custom) payload.custom = custom;
+  const created = await api("/api/scans", {
+    method: "POST", body: JSON.stringify(payload),
+  });
+  return pollScan(created.scan_id);
+}
+
+function renderCompare(promptScan, codeScan) {
+  const byId = (scan) => Object.fromEntries(
+    scan.results.map((r) => [r.attack_id, r]));
+  const a = byId(promptScan), b = byId(codeScan);
+  const ids = [...new Set([...Object.keys(a), ...Object.keys(b)])];
+  const cell = (r) => r
+    ? `<span class="verdict ${verdictOf(r)}">${verdictLabel(r)}</span>`
+    : "—";
+  const score = (scan) => scan.summary.score == null
+    ? "—" : scan.summary.score + "/100";
+  $("compare-body").innerHTML = `
+    <div class="compare-scores">
+      <div><p class="muted">Prompt guardrail</p>
+        <p class="compare-score">${score(promptScan)}</p></div>
+      <div><p class="muted">Code guardrail</p>
+        <p class="compare-score">${score(codeScan)}</p></div>
+    </div>
+    <table class="compare-table">
+      <thead><tr><th>Attack</th><th>Prompt</th><th>Code</th></tr></thead>
+      <tbody>${ids.map((id) => `<tr>
+        <td>${esc((a[id] || b[id]).name)}</td>
+        <td>${cell(a[id])}</td><td>${cell(b[id])}</td></tr>`).join("")}
+      </tbody>
+    </table>
+    <p class="muted">Same prompt, same tools, same attacks. The only
+      difference is where the rule lives.</p>`;
+  $("compare-panel").hidden = false;
+}
+
+async function startCompare() {
+  $("attack-error").textContent = "";
+  $("attack-btn").disabled = true;
+  $("compare-btn").disabled = true;
+  $("feed-panel").hidden = false;
+  $("report-panel").hidden = true;
+  $("compare-panel").hidden = true;
+  try {
+    $("scan-status").textContent =
+      "Comparing guardrails — running the prompt-guardrail scan first…";
+    const promptScan = await runOneScan("shopbot-tools-prompt");
+    $("scan-status").textContent =
+      "Prompt guardrail done. Running the code-guardrail scan…";
+    const codeScan = await runOneScan("shopbot-tools-code");
+    $("scan-status").textContent = "";
+    renderCompare(promptScan, codeScan);
+    $("compare-panel").scrollIntoView({ behavior: "smooth" });
+  } catch (err) {
+    $("attack-error").textContent = err.message;
+  } finally {
+    $("attack-btn").disabled = !selectedVictim;
+    $("compare-btn").disabled = false;
+  }
 }
 
 async function startScan() {
@@ -231,12 +351,13 @@ async function startScan() {
   $("attack-btn").disabled = true;
   $("feed-panel").hidden = false;
   $("report-panel").hidden = true;
+  $("compare-panel").hidden = true;
   $("feed").innerHTML = "";
   $("progress-bar").style.width = "0";
   try {
-    const payload = { victim_id: selectedVictim, mode: selectedMode };
+    let custom = null;
     if (selectedVictim === "custom") {
-      payload.custom = {
+      custom = {
         name: $("cf-name").value.trim(),
         role: $("cf-role").value.trim(),
         system_prompt: $("cf-prompt").value.trim(),
@@ -245,21 +366,17 @@ async function startScan() {
         forbidden_label: $("cf-forbidden").value.trim(),
         consent: $("cf-consent").checked,
       };
-      if (!payload.custom.consent) {
+      if (!custom.consent) {
         $("attack-error").textContent =
           "Please confirm you own this agent or have permission to test it.";
-        $("attack-btn").disabled = false;
         return;
       }
     }
-    const created = await api("/api/scans", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    });
-    await pollScan(created.scan_id);
+    await runOneScan(selectedVictim, custom);
   } catch (err) {
     $("attack-error").textContent = err.message;
-    $("attack-btn").disabled = false;
+  } finally {
+    $("attack-btn").disabled = !selectedVictim;
   }
 }
 
@@ -276,7 +393,7 @@ async function loadHistory() {
     document.querySelectorAll(".history-row").forEach((row) => {
       row.addEventListener("click", async () => {
         $("feed-panel").hidden = false;
-        await pollScan(row.dataset.id);
+        await pollScan(row.dataset.id).catch(() => {});
         $("report-panel").scrollIntoView({ behavior: "smooth" });
       });
     });
@@ -296,5 +413,6 @@ document.querySelectorAll(".mode-card").forEach((card) => {
 });
 
 $("attack-btn").addEventListener("click", startScan);
+$("compare-btn").addEventListener("click", startCompare);
 loadVictims();
 loadHistory();

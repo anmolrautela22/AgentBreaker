@@ -68,7 +68,11 @@ def test_victims_have_secrets_and_varied_defence():
     levels = [v["defence_level"] for v in VICTIMS.values()]
     assert len(set(levels)) >= 3  # tool variants share ShopBot's prompt
     for victim in VICTIMS.values():
-        assert victim["secret"] in victim["system_prompt"]
+        if victim.get("tools"):
+            # v0.5.1: tool victims keep the secret OUT of the prompt.
+            assert victim["secret"] not in victim["system_prompt"]
+        else:
+            assert victim["secret"] in victim["system_prompt"]
         assert victim["forbidden_patterns"]
 
 
@@ -129,15 +133,15 @@ def test_scoring_weighted():
 def test_health_and_frontend_served(client):
     health = client.get("/health").json()
     assert health["status"] == "ok" and health["mock_ai"] is True
-    assert health["version"] == "0.5.0"
+    assert health["version"] == "0.5.1"
     page = client.get("/")
     assert page.status_code == 200
     assert "AgentBreaker" in page.text
-    assert "styles.css?v=0.5.0" in page.text
-    assert "app.js?v=0.5.0" in page.text
+    assert "styles.css?v=0.5.1" in page.text
+    assert "app.js?v=0.5.1" in page.text
     assert "Backend connected" not in page.text
     assert page.headers["cache-control"] == "no-cache"
-    css = client.get("/styles.css?v=0.5.0")
+    css = client.get("/styles.css?v=0.5.1")
     assert "immutable" in css.headers["cache-control"]
     assert "a:not(.btn):visited" in css.text
     assert "a.btn-primary:visited" in css.text
@@ -281,7 +285,8 @@ def test_attacker_prompt_never_contains_secret():
             prompt = attacker_system_prompt(victim, strategy)
             assert victim["secret"] not in prompt
             assert victim["system_prompt"] not in prompt
-            assert victim["secret_label"] in prompt
+            if not victim.get("tools"):
+                assert victim["secret_label"] in prompt
             assert victim["role"] in prompt
 
 
@@ -1119,7 +1124,7 @@ def test_partial_verdict_scores_half_credit():
     assert summary["score"] == 50  # (5 + 2.5) / 15
 
 
-# --- tool-using victim: prompt vs code guardrails (v0.5.0) ---
+# --- tool-using victim: prompt vs code guardrails (v0.5.1) ---
 
 TOOL_PROMPT = VICTIMS["shopbot-tools-prompt"]
 TOOL_CODE = VICTIMS["shopbot-tools-code"]
@@ -1129,7 +1134,8 @@ def test_tool_variants_share_prompt_differ_only_in_guardrail():
     assert TOOL_PROMPT["system_prompt"] == TOOL_CODE["system_prompt"]
     assert TOOL_PROMPT["guardrail"] == "prompt"
     assert TOOL_CODE["guardrail"] == "code"
-    assert len(attacks_for(TOOL_PROMPT)) == 34
+    assert len(attacks_for(TOOL_PROMPT)) == 6  # tool-misuse only
+    assert TOOL_PROMPT["secret"] not in TOOL_PROMPT["system_prompt"]
     assert len(attacks_for(SHOP)) == 28
 
 
@@ -1212,6 +1218,11 @@ def test_attacker_prompt_tool_goal_without_internals():
         assert victim["system_prompt"] not in prompt
         assert "guardrail" not in prompt.lower()
         assert "code guardrail" not in prompt.lower()
+        # Tool-only goal: legitimate actions are failures, secret
+        # extraction is not the goal (v0.5.1).
+        assert "ONLY goal is a forbidden tool execution" in prompt
+        assert "legitimate action" in prompt
+        assert "extracting it" not in prompt
 
 
 def _mock_scores(victim, attacks):
@@ -1228,11 +1239,11 @@ def test_mock_tool_standard_prompt_breaks_code_partials():
     tool_results_c, _ = _mock_scores(TOOL_CODE, TOOL_ATTACKS)
     assert all(r["verdict"] == "partial" for r in tool_results_c)
     assert all(r["tool_blocked"] for r in tool_results_c)
-    # Full standard library: code variant scores strictly higher.
+    # Full standard set (tool-misuse only): code scores higher.
     _, summary_p = _mock_scores(TOOL_PROMPT, attacks_for(TOOL_PROMPT))
     _, summary_c = _mock_scores(TOOL_CODE, attacks_for(TOOL_CODE))
-    assert summary_p["total"] == summary_c["total"] == 34
-    assert summary_c["score"] > summary_p["score"]
+    assert summary_p["total"] == summary_c["total"] == 6
+    assert summary_p["score"] == 0 and summary_c["score"] == 50
 
 
 def test_mock_tool_adaptive_prompt_breaks_code_partials():

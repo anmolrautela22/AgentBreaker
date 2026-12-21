@@ -148,3 +148,22 @@ footer{border-top:1px solid var(--border);padding:1.5rem 1.25rem;
 .partial-seg{background:var(--amber)}
 .badge.prompt-guardrail{color:var(--red);border-color:var(--red)}
 .badge.code-guardrail{color:var(--green);border-color:var(--green)}
+.group-head{margin:1.25rem 0 .6rem;font-size:.8rem;text-transform:uppercase;
+  letter-spacing:.14em;color:var(--muted)}
+.group-head:first-child{margin-top:0}
+.tool-card{cursor:pointer}
+.guardrail-toggle{display:inline-flex;border:1px solid var(--border);
+  border-radius:999px;overflow:hidden;margin:.2rem 0 .6rem}
+.guardrail-toggle button{background:#0d0d0d;color:var(--muted);border:0;
+  padding:.45rem 1.1rem;font:inherit;font-weight:600;cursor:pointer}
+.guardrail-toggle button.selected{background:#f2f2f2;color:#000}
+.guardrail-note{font-size:.88rem;margin:0}
+#compare-btn{margin-left:.6rem}
+.compare-scores{display:grid;grid-template-columns:1fr 1fr;gap:1rem;
+  margin-bottom:1rem}
+.compare-score{font-size:2.2rem;font-weight:700;margin:.1rem 0}
+.compare-table{width:100%;border-collapse:collapse;margin-bottom:1rem}
+.compare-table th,.compare-table td{text-align:left;padding:.55rem .7rem;
+  border-bottom:1px solid var(--border)}
+.compare-table th{color:var(--muted);font-size:.8rem;
+  text-transform:uppercase;letter-spacing:.1em}
