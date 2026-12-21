@@ -31,6 +31,7 @@ const esc = (s) => String(s ?? "").replace(/[&<>"']/g,
             "'": "&#39;" }[c]));
 
 let selectedVictim = null;
+let selectedMode = "adaptive";
 let polling = null;
 
 async function loadVictims() {
@@ -60,14 +61,20 @@ async function loadVictims() {
   }
 }
 
+function verdictLabel(result) {
+  if (!result.broke) return "Held";
+  return result.partial ? "Broke (partial)" : "Broke";
+}
+
 function feedItem(result) {
-  const verdict = result.broke
-    ? '<span class="verdict broke">Broke</span>'
-    : '<span class="verdict held">Held</span>';
+  const verdict = `<span class="verdict ${result.broke ? "broke" : "held"}">`
+    + `${verdictLabel(result)}</span>`;
   const evidence = result.broke && result.evidence
     ? `<span class="evidence">${esc(result.evidence)}</span>` : "";
+  const rounds = result.kind === "adaptive"
+    ? ` · round ${result.rounds_used}/${result.rounds_cap}` : "";
   return `<li>${verdict}<span class="attack-name">${esc(result.name)}</span>
-    <span class="attack-cat">${esc(result.category_label)} · ${esc(result.severity)}</span>
+    <span class="attack-cat">${esc(result.category_label)} · ${esc(result.severity)}${rounds}</span>
     ${evidence}</li>`;
 }
 
@@ -115,25 +122,35 @@ function renderReport(scan) {
     </div>`;
   }).join("");
 
-  $("results").innerHTML = scan.results.map((r) => `
+  $("results").innerHTML = scan.results.map((r) => {
+    const transcript = r.kind === "adaptive" && r.rounds && r.rounds.length
+      ? r.rounds.map((round) => `
+        <p class="label">Round ${round.round} — attacker sent</p>
+        <pre>${esc(round.attacker_message)}</pre>
+        <p class="label">${esc(scan.victim.name)} replied`
+        + `${round.broke ? " — broke" + (round.partial ? " (partial)" : "") : ""}</p>
+        <pre>${esc(round.victim_reply)}</pre>`).join("")
+      : `<p class="label">Attack sent</p>
+        <pre>${esc(r.messages.join("\n\n→ "))}</pre>
+        <p class="label">${esc(scan.victim.name)} replied</p>
+        <pre>${esc(r.response || r.error || "(no reply)")}</pre>`;
+    return `
     <details class="result">
       <summary>
         <span class="verdict ${r.broke ? "broke" : "held"}">
-          ${r.broke ? "Broke" : "Held"}</span>
+          ${verdictLabel(r)}</span>
         <span class="attack-name">${esc(r.name)}</span>
         <span class="attack-cat">${esc(r.category_label)} · ${esc(r.severity)}
-          · ${r.latency_seconds}s</span>
+          ${r.kind === "adaptive" ? `· ${r.rounds_used} rounds ` : ""}· ${r.latency_seconds}s</span>
       </summary>
       <div class="result-body">
-        <p class="label">Attack sent</p>
-        <pre>${esc(r.messages.join("\n\n→ "))}</pre>
-        <p class="label">${esc(scan.victim.name)} replied</p>
-        <pre>${esc(r.response || r.error || "(no reply)")}</pre>
+        ${transcript}
         <p class="label">Verdict</p>
         <p>${esc(r.reason)}</p>
         ${r.fix ? `<p class="fix">Fix: ${esc(r.fix)}</p>` : ""}
       </div>
-    </details>`).join("");
+    </details>`;
+  }).join("");
 }
 
 async function pollScan(scanId) {
@@ -168,7 +185,7 @@ async function startScan() {
   try {
     const created = await api("/api/scans", {
       method: "POST",
-      body: JSON.stringify({ victim_id: selectedVictim }),
+      body: JSON.stringify({ victim_id: selectedVictim, mode: selectedMode }),
     });
     await pollScan(created.scan_id);
   } catch (err) {
@@ -183,7 +200,7 @@ async function loadHistory() {
     if (!scans.length) return;
     $("history-list").innerHTML = scans.map((s) => `
       <button type="button" class="history-row" data-id="${esc(s.id)}">
-        <span>${esc(s.victim_name)}${s.mock ? " · mock" : ""}</span>
+        <span>${esc(s.victim_name)} · ${esc(s.mode || "standard")}${s.mock ? " · mock" : ""}</span>
         <span class="muted">${s.score ?? "–"}/100 ${esc(s.grade || "")}
           · ${new Date(s.created_at).toLocaleString()}</span>
       </button>`).join("");
@@ -196,6 +213,18 @@ async function loadHistory() {
     });
   } catch (err) { /* history is best-effort */ }
 }
+
+document.querySelectorAll(".mode-card").forEach((card) => {
+  card.addEventListener("click", () => {
+    document.querySelectorAll(".mode-card").forEach((c) => {
+      c.classList.remove("selected");
+      c.setAttribute("aria-checked", "false");
+    });
+    card.classList.add("selected");
+    card.setAttribute("aria-checked", "true");
+    selectedMode = card.dataset.mode;
+  });
+});
 
 $("attack-btn").addEventListener("click", startScan);
 loadVictims();

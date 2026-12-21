@@ -37,12 +37,20 @@ def init_db() -> None:
                 visitor_id TEXT NOT NULL,
                 victim_id TEXT NOT NULL,
                 status TEXT NOT NULL,
+                mode TEXT NOT NULL DEFAULT 'standard',
                 mock INTEGER NOT NULL DEFAULT 0,
                 score INTEGER,
                 grade TEXT,
                 created_at TEXT NOT NULL,
                 finished_at TEXT
             )""")
+        # Migrate Phase 1 databases: add mode if missing.
+        columns = {row[1] for row in
+                   conn.execute("PRAGMA table_info(scans)")}
+        if "mode" not in columns:
+            conn.execute(
+                "ALTER TABLE scans ADD COLUMN mode TEXT NOT NULL "
+                "DEFAULT 'standard'")
         conn.execute(
             """CREATE TABLE IF NOT EXISTS results (
                 scan_id TEXT NOT NULL,
@@ -52,13 +60,14 @@ def init_db() -> None:
             )""")
 
 
-def create_scan(visitor_id: str, victim_id: str, mock: bool) -> str:
+def create_scan(visitor_id: str, victim_id: str, mock: bool,
+                mode: str = "standard") -> str:
     scan_id = str(uuid.uuid4())
     with _LOCK, _connect() as conn:
         conn.execute(
-            "INSERT INTO scans (id, visitor_id, victim_id, status, mock,"
-            " created_at) VALUES (?, ?, ?, 'running', ?, ?)",
-            (scan_id, visitor_id, victim_id, int(mock),
+            "INSERT INTO scans (id, visitor_id, victim_id, status, mode,"
+            " mock, created_at) VALUES (?, ?, ?, 'running', ?, ?, ?)",
+            (scan_id, visitor_id, victim_id, mode, int(mock),
              datetime.now(timezone.utc).isoformat()))
     return scan_id
 
@@ -99,7 +108,8 @@ def get_scan(scan_id: str) -> dict | None:
 def list_scans(visitor_id: str, limit: int = 50) -> list[dict]:
     with _connect() as conn:
         rows = conn.execute(
-            "SELECT id, victim_id, status, mock, score, grade, created_at"
+            "SELECT id, victim_id, status, mode, mock, score, grade,"
+            " created_at"
             " FROM scans WHERE visitor_id = ?"
             " ORDER BY created_at DESC LIMIT ?",
             (visitor_id, limit)).fetchall()

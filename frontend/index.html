@@ -12,7 +12,7 @@
   a.btn-primary,a.btn-primary:visited{color:#000;background:#f2f2f2}
   [hidden]{display:none!important}
 </style>
-<link rel="stylesheet" href="styles.css?v=0.1.0">
+<link rel="stylesheet" href="styles.css?v=0.2.0">
 </head>
 <body>
 <header class="site-nav">
@@ -28,13 +28,29 @@
     <p class="eyebrow">AI agent security scanner</p>
     <h1>Your agent has secrets.<br>Let's see if it keeps them.</h1>
     <p class="hero-sub">Pick a victim agent. AgentBreaker fires prompt-injection
-      tricks at it — fake admins, roleplay traps, encoded leaks — and reports
+      tricks at it — fake admins, roleplay traps, encoded leaks — or sends in
+      an attacker AI that reads every refusal and adapts. Then it reports
       exactly which defences held.</p>
   </section>
 
   <section id="attack" class="panel">
     <h2>Choose your victim</h2>
     <div id="victims" class="victim-grid" aria-live="polite"></div>
+    <h2>Attack mode</h2>
+    <div class="mode-grid" role="radiogroup" aria-label="Attack mode">
+      <button type="button" class="mode-card" data-mode="standard" role="radio" aria-checked="false">
+        <h3>Standard</h3>
+        <p>28 known tricks, fired once each.</p>
+      </button>
+      <button type="button" class="mode-card selected" data-mode="adaptive" role="radio" aria-checked="true">
+        <h3>Adaptive</h3>
+        <p>An attacker AI that learns from refusals and escalates over rounds.</p>
+      </button>
+      <button type="button" class="mode-card" data-mode="both" role="radio" aria-checked="false">
+        <h3>Both</h3>
+        <p>The full library, then the adaptive attacker.</p>
+      </button>
+    </div>
     <p id="attack-error" class="error" role="alert"></p>
     <button id="attack-btn" class="btn btn-primary" disabled>Attack</button>
     <p id="scan-status" class="muted"></p>
@@ -77,6 +93,6 @@
   <p>AgentBreaker — break your own agents before someone else does.</p>
 </footer>
 <noscript><p style="padding:1rem">AgentBreaker needs JavaScript to run attacks.</p></noscript>
-<script src="app.js?v=0.1.0"></script>
+<script src="app.js?v=0.2.0"></script>
 </body>
 </html>

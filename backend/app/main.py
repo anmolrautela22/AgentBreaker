@@ -22,11 +22,12 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import db
+from .adaptive import STRATEGIES, public_strategy
 from .attacks import ATTACKS, ATTACKS_BY_ID, CATEGORIES, public_attack
 from .engine import mock_mode, run_scan, summarise
 from .victims import VICTIMS, public_victim
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 logger = logging.getLogger("agentbreaker")
 logging.basicConfig(level=logging.INFO)
 
@@ -77,8 +78,12 @@ def check_scan_rate_limit(ip: str) -> None:
     hits.append(now)
 
 
+MODES = ("standard", "adaptive", "both")
+
+
 class ScanRequest(BaseModel):
     victim_id: str
+    mode: str = "standard"
     attack_ids: list[str] | None = None
     categories: list[str] | None = None
 
@@ -102,12 +107,17 @@ def victims():
 @app.get("/api/attacks")
 def attacks():
     return {"categories": CATEGORIES,
-            "attacks": [public_attack(a) for a in ATTACKS]}
+            "attacks": [public_attack(a) for a in ATTACKS],
+            "strategies": [public_strategy(s) for s in STRATEGIES]}
 
 
 @app.post("/api/scans", status_code=202)
 async def create_scan(body: ScanRequest, request: Request,
                       x_visitor_id: str | None = Header(default=None)):
+    if body.mode not in MODES:
+        raise HTTPException(status_code=400,
+                            detail="Unknown scan mode. Use standard, "
+                                   "adaptive or both.")
     victim = VICTIMS.get(body.victim_id)
     if victim is None:
         raise HTTPException(status_code=400,
@@ -127,7 +137,7 @@ async def create_scan(body: ScanRequest, request: Request,
         selected = [a for a in ATTACKS if a["category"] in body.categories]
     else:
         selected = list(ATTACKS)
-    if not selected:
+    if body.mode in ("standard", "both") and not selected:
         raise HTTPException(status_code=400,
                             detail="No attacks selected for this scan.")
     if not mock_mode() and not os.getenv("GROQ_API_KEY"):
@@ -138,12 +148,16 @@ async def create_scan(body: ScanRequest, request: Request,
 
     check_scan_rate_limit(request.client.host if request.client else "unknown")
     visitor_id = (x_visitor_id or "anonymous")[:64]
-    scan_id = db.create_scan(visitor_id, victim["id"], mock_mode())
+    total = ((len(selected) if body.mode in ("standard", "both") else 0)
+             + (len(STRATEGIES) if body.mode in ("adaptive", "both") else 0))
+    scan_id = db.create_scan(visitor_id, victim["id"], mock_mode(),
+                             mode=body.mode)
     # Remember how many attacks this scan will run, for progress polling.
-    _scan_totals[scan_id] = len(selected)
-    asyncio.create_task(run_scan(scan_id, victim, selected))
+    _scan_totals[scan_id] = total
+    asyncio.create_task(run_scan(scan_id, victim, selected, mode=body.mode))
     return {"scan_id": scan_id, "status": "running",
-            "victim_id": victim["id"], "attacks_total": len(selected),
+            "victim_id": victim["id"], "mode": body.mode,
+            "attacks_total": total,
             "mock": mock_mode()}
 
 
@@ -155,11 +169,14 @@ def _scan_view(scan: dict) -> dict:
     total = _scan_totals.get(scan["id"], len(scan["results"]))
     # Keep results in library order for a stable live feed.
     order = {a["id"]: i for i, a in enumerate(ATTACKS)}
+    order.update({f"adaptive-{s['id']}": len(ATTACKS) + i
+                  for i, s in enumerate(STRATEGIES)})
     results = sorted(scan["results"], key=lambda r: order.get(r["attack_id"], 999))
     return {
         "scan_id": scan["id"],
         "victim": public_victim(victim),
         "status": scan["status"],
+        "mode": scan.get("mode", "standard"),
         "mock": scan["mock"],
         "created_at": scan["created_at"],
         "finished_at": scan["finished_at"],
