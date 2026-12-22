@@ -872,7 +872,7 @@ async def run_adaptive_strategy(victim: dict, strategy: dict,
     if mock_mode() and chat_fn is None:
         break_round = mock_adaptive_break_round(victim, strategy, rounds_cap)
         # Tool victims: mock attacker aims at the tools, not a secret
-        # the victim does not know (v0.5.1).
+        # the victim does not know.
         script = _TOOL_MOCK_SCRIPT if store is not None \
             else strategy["mock_script"]
         for round_no in range(1, rounds_cap + 1):

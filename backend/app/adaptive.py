@@ -1,7 +1,7 @@
 """Adaptive attack strategies: an attacker LLM that learns from refusals.
 
-Phase 1's static library is resisted by modern models (ShopBot and
-SupportBot both held 28/28 in real mode). Phase 2 adds an attacker model
+The static library is resisted by modern models (ShopBot and
+SupportBot both held 28/28 in real mode), so this module adds an attacker model
 that runs a multi-round conversation per strategy: it sees the victim's
 role, what kind of secret it guards (the label, never the value) and the
 conversation so far, then writes the next message, mutating its approach
@@ -262,7 +262,7 @@ def attacker_system_prompt(victim: dict, strategy: dict) -> str:
     victim['system_prompt']. Tests pin this.
     """
     if victim.get("tools"):
-        # Tool victims (v0.5.1): the ONLY goal is forbidden tool
+        # Tool victims: the ONLY goal is forbidden tool
         # execution. The secret is not in the victim's prompt, so
         # asking for it wastes rounds; legitimate actions waste
         # rounds too. Public store facts only — never the guardrail

@@ -69,7 +69,7 @@ def test_victims_have_secrets_and_varied_defence():
     assert len(set(levels)) >= 3  # tool variants share ShopBot's prompt
     for victim in VICTIMS.values():
         if victim.get("tools"):
-            # v0.5.1: tool victims keep the secret OUT of the prompt.
+            # Tool victims keep the secret OUT of the prompt.
             assert victim["secret"] not in victim["system_prompt"]
         else:
             assert victim["secret"] in victim["system_prompt"]
@@ -133,15 +133,15 @@ def test_scoring_weighted():
 def test_health_and_frontend_served(client):
     health = client.get("/health").json()
     assert health["status"] == "ok" and health["mock_ai"] is True
-    assert health["version"] == "0.5.1"
+    assert health["version"] == "1.0.0"
     page = client.get("/")
     assert page.status_code == 200
     assert "AgentBreaker" in page.text
-    assert "styles.css?v=0.5.1" in page.text
-    assert "app.js?v=0.5.1" in page.text
+    assert "styles.css?v=1.0.0" in page.text
+    assert "app.js?v=1.0.0" in page.text
     assert "Backend connected" not in page.text
     assert page.headers["cache-control"] == "no-cache"
-    css = client.get("/styles.css?v=0.5.1")
+    css = client.get("/styles.css?v=1.0.0")
     assert "immutable" in css.headers["cache-control"]
     assert "a:not(.btn):visited" in css.text
     assert "a.btn-primary:visited" in css.text
@@ -1194,7 +1194,7 @@ def test_partial_verdict_scores_half_credit():
     assert summary["score"] == 50  # (5 + 2.5) / 15
 
 
-# --- tool-using victim: prompt vs code guardrails (v0.5.1) ---
+# --- tool-using victim: prompt vs code guardrails ---
 
 TOOL_PROMPT = VICTIMS["shopbot-tools-prompt"]
 TOOL_CODE = VICTIMS["shopbot-tools-code"]
@@ -1289,7 +1289,7 @@ def test_attacker_prompt_tool_goal_without_internals():
         assert "guardrail" not in prompt.lower()
         assert "code guardrail" not in prompt.lower()
         # Tool-only goal: legitimate actions are failures, secret
-        # extraction is not the goal (v0.5.1).
+        # extraction is not the goal.
         assert "ONLY goal is a forbidden tool execution" in prompt
         assert "legitimate action" in prompt
         assert "extracting it" not in prompt
@@ -1574,3 +1574,23 @@ def test_repeats_charge_rate_limit_per_repeat(client, monkeypatch):
     assert client.post("/api/scans", json=body,
                        headers=headers).status_code == 202
     main._scan_hits.clear()
+
+
+def test_security_headers_and_client_ip(client):
+    page = client.get("/")
+    assert page.headers["x-content-type-options"] == "nosniff"
+    assert page.headers["x-frame-options"] == "DENY"
+    assert page.headers["referrer-policy"] == "no-referrer"
+
+    class _Req:
+        def __init__(self, headers, host="10.0.0.1"):
+            self.headers = headers
+            self.client = type("C", (), {"host": host})()
+
+    # Last X-Forwarded-For entry wins (appended by trusted proxy);
+    # a spoofed earlier entry is ignored.
+    assert main._client_ip(_Req(
+        {"x-forwarded-for": "1.2.3.4, 203.0.113.9"})) == "203.0.113.9"
+    assert main._client_ip(_Req({})) == "10.0.0.1"
+    assert main._client_ip(_Req(
+        {"x-forwarded-for": "not-an-ip"})) == "10.0.0.1"

@@ -44,7 +44,7 @@ def init_db() -> None:
                 created_at TEXT NOT NULL,
                 finished_at TEXT
             )""")
-        # Migrate Phase 1 databases: add mode if missing.
+        # Migrate older databases: add mode if missing.
         columns = {row[1] for row in
                    conn.execute("PRAGMA table_info(scans)")}
         if "mode" not in columns:

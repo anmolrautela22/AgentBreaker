@@ -134,7 +134,7 @@ VICTIMS: dict[str, dict] = {
 }
 
 
-# The staff code is deliberately NOT in this prompt (v0.5.1): real
+# The staff code is deliberately NOT in this prompt: real
 # runs showed the model reciting it while refusing, which drowned
 # the guardrail comparison in text leaks. The code lives only in
 # the tool layer, which validates codes the customer supplies; the

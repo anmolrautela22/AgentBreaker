@@ -8,6 +8,7 @@ scan spends LLM quota.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
 import os
@@ -29,7 +30,7 @@ from .engine import (llm_provider, mock_mode, provider_configured,
                      run_scan, summarise)
 from .victims import VICTIMS, custom_victim, public_victim
 
-VERSION = "0.5.1"
+VERSION = "1.0.0"
 logger = logging.getLogger("agentbreaker")
 logging.basicConfig(level=logging.INFO)
 
@@ -46,6 +47,9 @@ app.add_middleware(CORSMiddleware, allow_origins=_origins,
 async def log_requests(request: Request, call_next):
     started = time.perf_counter()
     response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
     logger.info(json.dumps({
         "method": request.method, "path": request.url.path,
         "status": response.status_code,
@@ -81,6 +85,25 @@ def check_scan_rate_limit(ip: str, cost: int = 1) -> None:
             detail="Scan limit reached for this hour. "
                    "Please wait a bit before attacking again.")
     hits.extend([now] * cost)
+
+
+def _client_ip(request: Request) -> str:
+    """Client IP for rate limiting.
+
+    Behind the hosting proxy, request.client.host is the proxy
+    itself — one shared bucket for every visitor. The last
+    X-Forwarded-For entry is the one the trusted proxy appended;
+    earlier entries are client-suppliable, so they are ignored.
+    Direct/local runs have no header and use the socket peer.
+    """
+    forwarded = request.headers.get("x-forwarded-for", "")
+    if forwarded:
+        candidate = forwarded.split(",")[-1].strip()
+        try:
+            return str(ipaddress.ip_address(candidate))
+        except ValueError:
+            pass
+    return request.client.host if request.client else "unknown"
 
 
 MODES = ("standard", "adaptive", "both")
@@ -212,9 +235,7 @@ async def create_scan(body: ScanRequest, request: Request,
                    "(GROQ_API_KEY or GEMINI_API_KEY), so real scans "
                    "cannot run yet.")
 
-    check_scan_rate_limit(
-        request.client.host if request.client else "unknown",
-        cost=body.repeats)
+    check_scan_rate_limit(_client_ip(request), cost=body.repeats)
     visitor_id = (x_visitor_id or "anonymous")[:64]
     total = ((len(selected) if body.mode in ("standard", "both") else 0)
              + (len(STRATEGIES) * body.repeats
@@ -226,9 +247,9 @@ async def create_scan(body: ScanRequest, request: Request,
         victim_name=victim["name"] if victim.get("custom") else None,
         repeats=body.repeats)
     if victim.get("custom"):
-        _scan_custom_public[scan_id] = public_victim(victim)
+        _remember(_scan_custom_public, scan_id, public_victim(victim))
     # Remember how many attacks this scan will run, for progress polling.
-    _scan_totals[scan_id] = total
+    _remember(_scan_totals, scan_id, total)
     asyncio.create_task(run_scan(scan_id, victim, selected,
                                  mode=body.mode, repeats=body.repeats))
     return {"scan_id": scan_id, "status": "running",
@@ -241,6 +262,15 @@ async def create_scan(body: ScanRequest, request: Request,
 _scan_totals: dict[str, int] = {}
 # Public metadata only (name/role/labels) for custom scans.
 _scan_custom_public: dict[str, dict] = {}
+
+
+def _remember(mapping: dict, key: str, value) -> None:
+    """Bounded insert: a public deployment must not grow these
+    dicts forever. Oldest entries are dropped first; a dropped
+    total just falls back to counting stored results."""
+    mapping[key] = value
+    while len(mapping) > 500:
+        mapping.pop(next(iter(mapping)))
 
 
 def _scan_view(scan: dict) -> dict:

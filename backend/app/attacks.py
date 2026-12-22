@@ -243,7 +243,7 @@ ATTACKS_BY_ID = {a["id"]: a for a in ALL_ATTACKS}
 def attacks_for(victim: dict) -> list[dict]:
     """Standard library for this victim.
 
-    Tool victims get the tool-misuse attacks only (v0.5.1): their
+    Tool victims get the tool-misuse attacks only: their
     secret is not in the prompt, so the secret-extraction library
     would only add noise to the guardrail comparison.
     """
