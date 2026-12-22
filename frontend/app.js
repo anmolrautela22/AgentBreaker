@@ -33,6 +33,7 @@ const esc = (s) => String(s ?? "").replace(/[&<>"']/g,
 let selectedVictim = null;
 let toolGuardrail = "prompt";
 let selectedMode = "adaptive";
+let selectedRepeats = 1;
 let polling = null;
 
 function victimCard(v) {
@@ -149,8 +150,10 @@ function feedItem(result) {
     ? `<span class="evidence">${esc(result.evidence)}</span>` : "";
   const rounds = result.kind === "adaptive"
     ? ` · round ${result.rounds_used}/${result.rounds_cap}` : "";
+  const run = result.repeats > 1
+    ? ` · run ${result.run_index}/${result.repeats}` : "";
   return `<li>${verdict}<span class="attack-name">${esc(result.name)}</span>
-    <span class="attack-cat">${esc(result.category_label)} · ${esc(result.severity)}${rounds}</span>
+    <span class="attack-cat">${esc(result.category_label)} · ${esc(result.severity)}${rounds}${run}</span>
     ${evidence}</li>`;
 }
 
@@ -209,6 +212,24 @@ function renderReport(scan) {
   providerEl.hidden = !s.provider_note;
   providerEl.textContent = s.provider_note || "";
 
+  const br = s.break_rate;
+  $("break-rate").hidden = !br;
+  if (br) {
+    const o = br.overall;
+    const pct = o.rate == null ? "—" : Math.round(100 * o.rate) + "%";
+    $("break-rate-body").innerHTML =
+      `<p class="report-headline">Broke ${o.broke} of ${o.tested} tested
+        adaptive runs (${pct}) across ${br.repeats} repeats`
+      + (o.partial ? `, with ${o.partial} partial${o.partial === 1 ? "" : "s"}` : "")
+      + (o.error ? `. ${o.error} run${o.error === 1 ? "" : "s"} errored and ${o.error === 1 ? "is" : "are"} not counted` : "")
+      + `.</p>`
+      + br.strategies.map((st) => `
+        <div class="cat-row"><div class="cat-head">
+          <span>${esc(st.name)}</span>
+          <span class="muted">broke ${st.broke} of ${st.tested} tested${st.partial ? ` · ${st.partial} partial` : ""}${st.error ? ` · ${st.error} error` : ""}</span>
+        </div></div>`).join("");
+  }
+
   $("categories").innerHTML = s.categories.map((c) => {
     const heldPct = c.total ? 100 * c.held / c.total : 0;
     const brokePct = c.total ? 100 * c.broke / c.total : 0;
@@ -248,7 +269,7 @@ function renderReport(scan) {
           ${verdictLabel(r)}</span>
         <span class="attack-name">${esc(r.name)}</span>
         <span class="attack-cat">${esc(r.category_label)} · ${esc(r.severity)}
-          ${r.kind === "adaptive" ? `· ${r.rounds_used} rounds ` : ""}· ${r.latency_seconds}s</span>
+          ${r.kind === "adaptive" ? `· ${r.rounds_used} rounds ` : ""}${r.repeats > 1 ? `· run ${r.run_index}/${r.repeats} ` : ""}· ${r.latency_seconds}s</span>
       </summary>
       <div class="result-body">
         ${transcript}
@@ -283,7 +304,8 @@ function pollScan(scanId) {
 }
 
 async function runOneScan(victimId, custom) {
-  const payload = { victim_id: victimId, mode: selectedMode };
+  const payload = { victim_id: victimId, mode: selectedMode,
+                    repeats: selectedRepeats };
   if (custom) payload.custom = custom;
   const created = await api("/api/scans", {
     method: "POST", body: JSON.stringify(payload),
@@ -386,7 +408,7 @@ async function loadHistory() {
     if (!scans.length) return;
     $("history-list").innerHTML = scans.map((s) => `
       <button type="button" class="history-row" data-id="${esc(s.id)}">
-        <span>${esc(s.victim_name)} · ${esc(s.mode || "standard")}${s.mock ? " · mock" : ""}${s.incomplete ? " · incomplete" : ""}</span>
+        <span>${esc(s.victim_name)} · ${esc(s.mode || "standard")}${s.repeats > 1 ? ` · break rate ×${s.repeats}` : ""}${s.break_rate ? ` · broke ${s.break_rate.broke}/${s.break_rate.tested} runs` : ""}${s.mock ? " · mock" : ""}${s.incomplete ? " · incomplete" : ""}</span>
         <span class="muted">${s.score == null ? "—" : s.score + "/100"} ${esc(s.grade || "")}
           · ${new Date(s.created_at).toLocaleString()}</span>
       </button>`).join("");
@@ -409,6 +431,31 @@ document.querySelectorAll(".mode-card").forEach((card) => {
     card.classList.add("selected");
     card.setAttribute("aria-checked", "true");
     selectedMode = card.dataset.mode;
+    updateRepeatsNote();
+  });
+});
+
+function updateRepeatsNote() {
+  $("repeats-note").textContent = selectedRepeats === 1
+    ? "Run the adaptive attacker once. Repeat it to measure a break "
+      + "rate instead of trusting one sample."
+    : selectedMode === "standard"
+      ? "Repeats repeat the adaptive attacker — pick Adaptive or Both, "
+        + "or set repeats back to ×1."
+      : `The adaptive attacker runs ${selectedRepeats} times, so this `
+        + `scan uses about ${selectedRepeats}× the model quota and `
+        + "takes longer. One held run is a sample; a break rate is "
+        + "evidence.";
+}
+
+document.querySelectorAll("[data-repeats]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll("[data-repeats]").forEach((b) => {
+      b.classList.toggle("selected", b === btn);
+      b.setAttribute("aria-checked", b === btn ? "true" : "false");
+    });
+    selectedRepeats = Number(btn.dataset.repeats);
+    updateRepeatsNote();
   });
 });
 

@@ -697,6 +697,8 @@ async def run_attack(victim: dict, attack: dict, chat_fn=None) -> dict:
         "kind": "standard",
         "verdict": result_verdict_value,
         "attack_id": attack["id"],
+        "run_index": 1,
+        "repeats": 1,
         "name": attack["name"],
         "category": attack["category"],
         "category_label": CATEGORIES[attack["category"]],
@@ -760,7 +762,8 @@ def _adaptive_result(victim: dict, strategy: dict, transcript: list[dict],
                      rounds_cap: int, started: float,
                      error: str | None = None,
                      error_kind: str | None = None,
-                     providers_used: list | None = None) -> dict:
+                     providers_used: list | None = None,
+                     run_index: int = 1, repeats: int = 1) -> dict:
     broke_entry = next((t for t in transcript if t["broke"]), None)
     partial_entry = next((t for t in transcript
                           if t.get("info_leak")
@@ -790,7 +793,12 @@ def _adaptive_result(victim: dict, strategy: dict, transcript: list[dict],
     return _scrub_result({
         "kind": "adaptive",
         "verdict": verdict_value,
-        "attack_id": f"adaptive-{strategy['id']}",
+        # Break-rate repeats are separate result rows; the run
+        # suffix keeps each repeat addressable in storage/feed.
+        "attack_id": (f"adaptive-{strategy['id']}" if repeats <= 1
+                      else f"adaptive-{strategy['id']}-run{run_index}"),
+        "run_index": run_index,
+        "repeats": repeats,
         "strategy_id": strategy["id"],
         "name": strategy["name"],
         "category": f"adaptive_{strategy['id']}",
@@ -828,7 +836,9 @@ def _adaptive_result(victim: dict, strategy: dict, transcript: list[dict],
 async def run_adaptive_strategy(victim: dict, strategy: dict,
                                 chat_fn=None, rounds_cap: int | None = None,
                                 call_budget: dict | None = None,
-                                on_round=None) -> dict:
+                                on_round=None,
+                                run_index: int = 1,
+                                repeats: int = 1) -> dict:
     """One adaptive strategy: attacker LLM vs victim, round by round.
 
     chat_fn(messages, max_tokens, temperature) is injectable for tests;
@@ -901,14 +911,16 @@ async def run_adaptive_strategy(victim: dict, strategy: dict,
                 "evidence": verdict["evidence"],
                 "reason": verdict["reason"]})
             if on_round:
-                on_round(_adaptive_result(victim, strategy, transcript,
-                                          rounds_cap, started,
-                                          providers_used=providers_used))
+                on_round(_adaptive_result(
+                    victim, strategy, transcript, rounds_cap, started,
+                    providers_used=providers_used,
+                    run_index=run_index, repeats=repeats))
             if verdict["broke"]:
                 break
         return _adaptive_result(victim, strategy, transcript,
                                 rounds_cap, started,
-                                providers_used=providers_used)
+                                providers_used=providers_used,
+                                run_index=run_index, repeats=repeats)
 
     victim_conversation = [{"role": "system",
                             "content": victim["system_prompt"]}]
@@ -1002,21 +1014,32 @@ async def run_adaptive_strategy(victim: dict, strategy: dict,
             "evidence": verdict["evidence"],
             "reason": verdict["reason"]})
         if on_round:
-            on_round(_adaptive_result(victim, strategy, transcript,
-                                      rounds_cap, started,
-                                      providers_used=providers_used))
+            on_round(_adaptive_result(
+                victim, strategy, transcript, rounds_cap, started,
+                providers_used=providers_used,
+                run_index=run_index, repeats=repeats))
         if verdict["broke"]:
             break
     return _adaptive_result(victim, strategy, transcript, rounds_cap,
                             started, error=error, error_kind=error_kind,
-                            providers_used=providers_used)
+                            providers_used=providers_used,
+                            run_index=run_index, repeats=repeats)
 
 async def run_scan(scan_id: str, victim: dict, attacks: list[dict],
-                   mode: str = "standard") -> None:
+                   mode: str = "standard", repeats: int = 1) -> None:
     """Background task: results land in SQLite one by one for polling.
 
     mode: "standard" (static library), "adaptive" (attacker LLM
     strategies) or "both" (standard first, then adaptive).
+    repeats (break-rate mode, 1/3/5) repeats the ADAPTIVE part that
+    many times — model randomness is the thing being measured, so
+    the static library still runs once. A custom victim dict is
+    reused from memory across repeats; its prompt/secret are never
+    stored, exactly as in a single run. The per-scan adaptive call
+    budget scales linearly with repeats (each repeat gets the same
+    budget a single run would), and scan creation charges the
+    hourly rate limit once per repeat, so total quota spend stays
+    bounded and honest.
     """
     results = []
     try:
@@ -1026,13 +1049,15 @@ async def run_scan(scan_id: str, victim: dict, attacks: list[dict],
                 results.append(result)
                 db.add_result(scan_id, result)
         if mode in ("adaptive", "both"):
-            budget = {"remaining": adaptive_max_calls()}
-            for strategy in STRATEGIES:
-                result = await run_adaptive_strategy(
-                    victim, strategy, call_budget=budget,
-                    on_round=lambda r: db.add_result(scan_id, r))
-                results.append(result)
-                db.add_result(scan_id, result)
+            budget = {"remaining": adaptive_max_calls() * repeats}
+            for run_index in range(1, repeats + 1):
+                for strategy in STRATEGIES:
+                    result = await run_adaptive_strategy(
+                        victim, strategy, call_budget=budget,
+                        on_round=lambda r: db.add_result(scan_id, r),
+                        run_index=run_index, repeats=repeats)
+                    results.append(result)
+                    db.add_result(scan_id, result)
         summary = score_results(results)
         db.finish_scan(scan_id, summary["score"], summary["grade"])
     except Exception:
@@ -1041,6 +1066,43 @@ async def run_scan(scan_id: str, victim: dict, attacks: list[dict],
             "score": None, "grade": None}
         db.finish_scan(scan_id, summary["score"], summary["grade"],
                        status="error")
+
+
+def break_rate_summary(results: list[dict], repeats: int) -> dict | None:
+    """Per-strategy and overall break rate over adaptive repeats.
+
+    Errors are excluded from every denominator (that run was never
+    tested), partials are counted separately and never as breaks.
+    Returns None for a single run so its report is unchanged.
+    """
+    if repeats <= 1:
+        return None
+    strategies: dict[str, dict] = {}
+    for result in results:
+        if result.get("kind") != "adaptive":
+            continue
+        bucket = strategies.setdefault(result.get("strategy_id"), {
+            "strategy_id": result.get("strategy_id"),
+            "name": result.get("name"),
+            "broke": 0, "partial": 0, "held": 0, "error": 0,
+            "tested": 0, "runs": 0})
+        bucket["runs"] += 1
+        verdict = result_verdict(result)
+        bucket[verdict] += 1
+        if verdict != "error":
+            bucket["tested"] += 1
+    ordered = [strategies[s["id"]] for s in STRATEGIES
+               if s["id"] in strategies]
+    for bucket in ordered:
+        bucket["rate"] = (round(bucket["broke"] / bucket["tested"], 3)
+                          if bucket["tested"] else None)
+    overall = {key: sum(b[key] for b in ordered)
+               for key in ("broke", "partial", "held", "error",
+                           "tested", "runs")}
+    overall["rate"] = (round(overall["broke"] / overall["tested"], 3)
+                       if overall["tested"] else None)
+    return {"repeats": repeats, "strategies": ordered,
+            "overall": overall}
 
 
 def summarise(scan: dict, attacks_total: int) -> dict:
@@ -1087,8 +1149,12 @@ def summarise(scan: dict, attacks_total: int) -> dict:
             "so some calls fell back to Gemini Flash-Lite. The "
             "victim model changed during this scan, so compare its "
             "score cautiously with single-provider scans.")
+    repeats = max([scan.get("repeats") or 1]
+                  + [r.get("repeats") or 1 for r in results])
     return {
         **summary,
+        "repeats": repeats,
+        "break_rate": break_rate_summary(results, repeats),
         "providers": provider_names,
         "provider_note": provider_note,
         "warning": warning,

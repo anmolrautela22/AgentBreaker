@@ -73,10 +73,19 @@
         <p>The full library, then the adaptive attacker.</p>
       </button>
     </div>
+    <h2>Break-rate repeats</h2>
+    <div class="repeats-row">
+      <div class="guardrail-toggle" role="radiogroup" aria-label="Adaptive repeats">
+        <button type="button" data-repeats="1" class="selected" role="radio" aria-checked="true">×1</button>
+        <button type="button" data-repeats="3" role="radio" aria-checked="false">×3</button>
+        <button type="button" data-repeats="5" role="radio" aria-checked="false">×5</button>
+      </div>
+      <p class="muted" id="repeats-note">Run the adaptive attacker once.
+        Repeat it to measure a break rate instead of trusting one sample.</p>
+    </div>
     <p id="attack-error" class="error" role="alert"></p>
     <button id="attack-btn" class="btn btn-primary" disabled>Attack</button>
     <button id="compare-btn" class="btn" hidden>Compare guardrails</button>
-    <p class="muted">Adaptive scans take a few minutes on free-tier limits.</p>
     <p id="scan-status" class="muted"></p>
   </section>
 
@@ -107,6 +116,10 @@
         <p id="report-warning" class="report-warning" hidden></p>
         <p id="report-provider" class="muted" hidden></p>
       </div>
+    </div>
+    <div id="break-rate" hidden>
+      <h3>Break rate</h3>
+      <div id="break-rate-body"></div>
     </div>
     <h3>By attack category</h3>
     <div id="categories"></div>

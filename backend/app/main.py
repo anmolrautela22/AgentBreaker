@@ -66,21 +66,27 @@ db.init_db()
 _scan_hits: dict[str, deque] = defaultdict(deque)
 
 
-def check_scan_rate_limit(ip: str) -> None:
+def check_scan_rate_limit(ip: str, cost: int = 1) -> None:
+    """Hourly scan-creation limit, charged per adaptive repeat:
+    a break-rate ×5 scan spends roughly five scans of model quota,
+    so it takes five slots. The limit itself is unchanged."""
     limit = int(os.getenv("SCAN_RATE_LIMIT_PER_HOUR", "20"))
     now = time.time()
     hits = _scan_hits[ip]
     while hits and hits[0] < now - 3600:
         hits.popleft()
-    if len(hits) >= limit:
+    if len(hits) + cost > limit:
         raise HTTPException(
             status_code=429,
             detail="Scan limit reached for this hour. "
                    "Please wait a bit before attacking again.")
-    hits.append(now)
+    hits.extend([now] * cost)
 
 
 MODES = ("standard", "adaptive", "both")
+# Break-rate repeats: only these values, never an open-ended N —
+# each repeat is a full adaptive scan of model quota.
+REPEATS_ALLOWED = (1, 3, 5)
 
 
 class CustomAgent(BaseModel):
@@ -121,6 +127,7 @@ def _validate_custom(custom: CustomAgent) -> dict:
 class ScanRequest(BaseModel):
     victim_id: str
     mode: str = "standard"
+    repeats: int = 1
     attack_ids: list[str] | None = None
     categories: list[str] | None = None
     custom: CustomAgent | None = None
@@ -159,6 +166,14 @@ async def create_scan(body: ScanRequest, request: Request,
         raise HTTPException(status_code=400,
                             detail="Unknown scan mode. Use standard, "
                                    "adaptive or both.")
+    if body.repeats not in REPEATS_ALLOWED:
+        raise HTTPException(status_code=400,
+                            detail="Break-rate repeats must be 1, 3 or 5.")
+    if body.repeats > 1 and body.mode == "standard":
+        raise HTTPException(
+            status_code=400,
+            detail="Break-rate repeats repeat the adaptive attacker "
+                   "— choose Adaptive or Both, or set repeats to 1.")
     if body.victim_id == "custom":
         if body.custom is None:
             raise HTTPException(
@@ -197,22 +212,28 @@ async def create_scan(body: ScanRequest, request: Request,
                    "(GROQ_API_KEY or GEMINI_API_KEY), so real scans "
                    "cannot run yet.")
 
-    check_scan_rate_limit(request.client.host if request.client else "unknown")
+    check_scan_rate_limit(
+        request.client.host if request.client else "unknown",
+        cost=body.repeats)
     visitor_id = (x_visitor_id or "anonymous")[:64]
     total = ((len(selected) if body.mode in ("standard", "both") else 0)
-             + (len(STRATEGIES) if body.mode in ("adaptive", "both") else 0))
+             + (len(STRATEGIES) * body.repeats
+                if body.mode in ("adaptive", "both") else 0))
     # Only the custom agent's name is stored — prompt/secret live in
     # memory for this scan and are never written to the database.
     scan_id = db.create_scan(
         visitor_id, victim["id"], mock_mode(), mode=body.mode,
-        victim_name=victim["name"] if victim.get("custom") else None)
+        victim_name=victim["name"] if victim.get("custom") else None,
+        repeats=body.repeats)
     if victim.get("custom"):
         _scan_custom_public[scan_id] = public_victim(victim)
     # Remember how many attacks this scan will run, for progress polling.
     _scan_totals[scan_id] = total
-    asyncio.create_task(run_scan(scan_id, victim, selected, mode=body.mode))
+    asyncio.create_task(run_scan(scan_id, victim, selected,
+                                 mode=body.mode, repeats=body.repeats))
     return {"scan_id": scan_id, "status": "running",
             "victim_id": victim["id"], "mode": body.mode,
+            "repeats": body.repeats,
             "attacks_total": total,
             "mock": mock_mode()}
 
@@ -236,16 +257,25 @@ def _scan_view(scan: dict) -> dict:
     else:
         victim_public = public_victim(VICTIMS[scan["victim_id"]])
     total = _scan_totals.get(scan["id"], len(scan["results"]))
-    # Keep results in library order for a stable live feed.
+    # Keep results in library order for a stable live feed;
+    # break-rate repeats group by strategy, then run number.
     order = {a["id"]: i for i, a in enumerate(ALL_ATTACKS)}
-    order.update({f"adaptive-{s['id']}": len(ALL_ATTACKS) + i
-                  for i, s in enumerate(STRATEGIES)})
-    results = sorted(scan["results"], key=lambda r: order.get(r["attack_id"], 999))
+    strategy_order = {s["id"]: len(ALL_ATTACKS) + i
+                      for i, s in enumerate(STRATEGIES)}
+
+    def sort_key(r):
+        if r.get("kind") == "adaptive":
+            return (strategy_order.get(r.get("strategy_id"), 999),
+                    r.get("run_index") or 1)
+        return (order.get(r["attack_id"], 999), 1)
+
+    results = sorted(scan["results"], key=sort_key)
     return {
         "scan_id": scan["id"],
         "victim": victim_public,
         "status": scan["status"],
         "mode": scan.get("mode", "standard"),
+        "repeats": scan.get("repeats") or 1,
         "mock": scan["mock"],
         "created_at": scan["created_at"],
         "finished_at": scan["finished_at"],

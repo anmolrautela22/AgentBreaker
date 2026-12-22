@@ -167,3 +167,8 @@ footer{border-top:1px solid var(--border);padding:1.5rem 1.25rem;
   border-bottom:1px solid var(--border)}
 .compare-table th{color:var(--muted);font-size:.8rem;
   text-transform:uppercase;letter-spacing:.1em}
+
+.repeats-row{display:flex;align-items:center;gap:1rem;flex-wrap:wrap;margin-bottom:1.25rem}
+.repeats-row .guardrail-toggle{margin:0}
+.repeats-row p{margin:0;flex:1;min-width:220px}
+#break-rate-body .cat-row{margin-bottom:.6rem}

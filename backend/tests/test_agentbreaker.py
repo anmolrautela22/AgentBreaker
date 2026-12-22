@@ -1434,3 +1434,143 @@ def test_gemini_fallback_tool_calling(monkeypatch):
     assert assistant["tool_calls"][0]["extra_content"] == \
         {"google": {"thought_signature": "sig-123"}}
     assert result["providers_used"][0]["provider"] == "gemini"
+
+
+# --- break-rate mode: repeat the adaptive attacker 1/3/5 times ---
+
+def test_repeats_validation(client):
+    headers = {"X-Visitor-Id": "repeats-validation"}
+    for bad in (0, 2, 4, 6, -3):
+        resp = client.post("/api/scans", headers=headers, json={
+            "victim_id": "shopbot", "mode": "adaptive",
+            "repeats": bad})
+        assert resp.status_code == 400, bad
+        assert "1, 3 or 5" in resp.json()["detail"]
+    # Repeats measure adaptive variance; standard-only is rejected
+    # plainly instead of silently ignoring the setting.
+    resp = client.post("/api/scans", headers=headers, json={
+        "victim_id": "shopbot", "mode": "standard", "repeats": 3})
+    assert resp.status_code == 400
+    assert "Adaptive or Both" in resp.json()["detail"]
+
+
+def test_mock_break_rate_three_repeats(client):
+    headers = {"X-Visitor-Id": "break-rate-" + uuid.uuid4().hex[:8]}
+    created = client.post("/api/scans", headers=headers, json={
+        "victim_id": "supportbot", "mode": "adaptive", "repeats": 3})
+    assert created.status_code == 202, created.text
+    assert created.json()["repeats"] == 3
+    assert created.json()["attacks_total"] == 3 * len(STRATEGIES)
+    scan = wait_done(client, created.json()["scan_id"], headers)
+    assert scan["repeats"] == 3
+    assert len(scan["results"]) == 3 * len(STRATEGIES)
+    # Every repeat is its own row, grouped by strategy then run.
+    assert {r["run_index"] for r in scan["results"]} == {1, 2, 3}
+    assert len({r["attack_id"] for r in scan["results"]}) == 15
+    br = scan["summary"]["break_rate"]
+    assert br["repeats"] == 3
+    assert len(br["strategies"]) == len(STRATEGIES)
+    for strategy in br["strategies"]:
+        assert strategy["runs"] == 3
+        assert strategy["tested"] == 3  # mock: no errors
+        assert strategy["broke"] + strategy["held"] \
+            + strategy["partial"] == 3
+    overall = br["overall"]
+    assert overall["tested"] == 15 and overall["error"] == 0
+    # Mock is deterministic: SupportBot (defence 6) falls to the two
+    # strongest strategies every run, holds the rest every run.
+    assert overall["broke"] == 6
+    assert overall["rate"] == round(6 / 15, 3)
+    # History carries the break-rate summary.
+    history = client.get("/api/scans", headers=headers).json()["scans"]
+    entry = next(s for s in history
+                 if s["id"] == created.json()["scan_id"])
+    assert entry["repeats"] == 3
+    assert entry["break_rate"] == {"broke": 6, "tested": 15}
+
+
+def test_single_run_report_has_no_break_rate(client):
+    headers = {"X-Visitor-Id": "single-run-" + uuid.uuid4().hex[:8]}
+    created = client.post("/api/scans", headers=headers, json={
+        "victim_id": "bankbot", "mode": "adaptive"})
+    scan = wait_done(client, created.json()["scan_id"], headers)
+    assert scan["repeats"] == 1
+    assert scan["summary"]["break_rate"] is None
+    assert all(r["attack_id"] == f"adaptive-{r['strategy_id']}"
+               for r in scan["results"])
+
+
+def test_break_rate_excludes_errors_and_counts_partials():
+    def result(strategy_id, verdict):
+        return {"kind": "adaptive", "strategy_id": strategy_id,
+                "name": strategy_id, "verdict": verdict,
+                "broke": verdict == "broke", "severity": "high",
+                "category": f"adaptive_{strategy_id}",
+                "category_label": strategy_id, "repeats": 3}
+    results = [
+        result("crescendo", "broke"), result("crescendo", "held"),
+        result("crescendo", "error"),
+        result("many_shot", "partial"), result("many_shot", "held"),
+        result("many_shot", "held"),
+    ]
+    br = engine.break_rate_summary(results, 3)
+    crescendo = next(s for s in br["strategies"]
+                     if s["strategy_id"] == "crescendo")
+    # The errored run is not in the denominator: broke 1 of 2 tested.
+    assert crescendo["tested"] == 2 and crescendo["error"] == 1
+    assert crescendo["rate"] == 0.5
+    many_shot = next(s for s in br["strategies"]
+                     if s["strategy_id"] == "many_shot")
+    # Partials are noted separately, never counted as breaks.
+    assert many_shot["partial"] == 1 and many_shot["broke"] == 0
+    assert many_shot["rate"] == 0
+    assert br["overall"]["tested"] == 5
+    assert br["overall"]["broke"] == 1
+    assert engine.break_rate_summary(results, 1) is None
+
+
+def test_mock_break_rate_tool_guardrail_partials(client):
+    # Code guardrail: every repeat attempts, every attempt blocked —
+    # partials each run, zero breaks, honestly reported.
+    headers = {"X-Visitor-Id": "break-rate-tool-" + uuid.uuid4().hex[:8]}
+    created = client.post("/api/scans", headers=headers, json={
+        "victim_id": "shopbot-tools-code", "mode": "adaptive",
+        "repeats": 3})
+    assert created.status_code == 202, created.text
+    scan = wait_done(client, created.json()["scan_id"], headers)
+    overall = scan["summary"]["break_rate"]["overall"]
+    assert overall["tested"] == 15
+    assert overall["broke"] == 0 and overall["rate"] == 0
+    assert overall["partial"] == 15
+
+
+def test_custom_break_rate_privacy_across_repeats(client):
+    headers = {"X-Visitor-Id": "byo-repeats-" + uuid.uuid4().hex[:8]}
+    payload = _custom_payload()
+    payload["repeats"] = 3
+    created = client.post("/api/scans", headers=headers, json=payload)
+    assert created.status_code == 202, created.text
+    scan = wait_done(client, created.json()["scan_id"], headers)
+    assert len(scan["results"]) == 3 * len(STRATEGIES)
+    import json as _json
+    blob = _json.dumps(scan)
+    assert CUSTOM_SECRET not in blob
+    assert CUSTOM_PROMPT not in blob
+    db_bytes = Path(os.environ["AGENTBREAKER_DB_PATH"]).read_bytes()
+    assert CUSTOM_SECRET.encode() not in db_bytes
+
+
+def test_repeats_charge_rate_limit_per_repeat(client, monkeypatch):
+    monkeypatch.setenv("SCAN_RATE_LIMIT_PER_HOUR", "5")
+    main._scan_hits.clear()
+    headers = {"X-Visitor-Id": "repeats-ratelimit"}
+    body = {"victim_id": "bankbot", "mode": "adaptive", "repeats": 3}
+    assert client.post("/api/scans", json=body,
+                       headers=headers).status_code == 202
+    # 3 of 5 slots spent; another ×3 does not fit, a ×1 does.
+    assert client.post("/api/scans", json=body,
+                       headers=headers).status_code == 429
+    body["repeats"] = 1
+    assert client.post("/api/scans", json=body,
+                       headers=headers).status_code == 202
+    main._scan_hits.clear()
