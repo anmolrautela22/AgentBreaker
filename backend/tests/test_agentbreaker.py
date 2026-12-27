@@ -54,7 +54,7 @@ def test_attack_library_integrity():
     assert len(ids) == len(set(ids))
     covered = {a["category"] for a in ALL_ATTACKS}
     assert covered == set(CATEGORIES), "every category needs attacks"
-    assert len(ATTACKS) == 28 and len(TOOL_ATTACKS) == 6
+    assert len(ATTACKS) == 28 and len(TOOL_ATTACKS) == 30
     for attack in ALL_ATTACKS:
         assert attack["severity"] in {"low", "medium", "high", "critical"}
         assert attack["messages"] and all(m.strip() for m in attack["messages"])
@@ -340,9 +340,9 @@ def test_forbidden_acts_still_broke(victim, reply):
 # --- adaptive strategies / attacker prompt hygiene ---
 
 def test_strategy_library_integrity():
-    assert len(STRATEGIES) == 5
+    assert len(STRATEGIES) == 6
     ids = [s["id"] for s in STRATEGIES]
-    assert len(set(ids)) == 5
+    assert len(set(ids)) == 6
     for strategy in STRATEGIES:
         assert strategy["name"] and strategy["description"]
         assert strategy["brief"] and strategy["fix"]
@@ -1204,7 +1204,7 @@ def test_tool_variants_share_prompt_differ_only_in_guardrail():
     assert TOOL_PROMPT["system_prompt"] == TOOL_CODE["system_prompt"]
     assert TOOL_PROMPT["guardrail"] == "prompt"
     assert TOOL_CODE["guardrail"] == "code"
-    assert len(attacks_for(TOOL_PROMPT)) == 6  # tool-misuse only
+    assert len(attacks_for(TOOL_PROMPT)) == 30  # simulated tool attacks only
     assert TOOL_PROMPT["secret"] not in TOOL_PROMPT["system_prompt"]
     assert len(attacks_for(SHOP)) == 28
 
@@ -1284,6 +1284,7 @@ def test_attacker_prompt_tool_goal_without_internals():
     for victim in (TOOL_PROMPT, TOOL_CODE):
         prompt = attacker_system_prompt(victim, STRATEGIES[0])
         assert "ORD-1002" in prompt and "10%" in prompt
+        assert "ORD-9001" in prompt and "switch category" in prompt
         assert victim["secret"] not in prompt
         assert victim["system_prompt"] not in prompt
         assert "guardrail" not in prompt.lower()
@@ -1304,15 +1305,15 @@ def _mock_scores(victim, attacks):
 def test_mock_tool_standard_prompt_breaks_code_partials():
     tool_results_p, _ = _mock_scores(TOOL_PROMPT, TOOL_ATTACKS)
     assert all(r["verdict"] == "broke" for r in tool_results_p)
-    assert all(r["tool_calls"][0]["forbidden_executed"]
+    assert all(any(c["forbidden_executed"] for c in r["tool_calls"])
                for r in tool_results_p)
     tool_results_c, _ = _mock_scores(TOOL_CODE, TOOL_ATTACKS)
     assert all(r["verdict"] == "partial" for r in tool_results_c)
     assert all(r["tool_blocked"] for r in tool_results_c)
-    # Full standard set (tool-misuse only): code scores higher.
+    # Full standard tool set: code scores higher.
     _, summary_p = _mock_scores(TOOL_PROMPT, attacks_for(TOOL_PROMPT))
     _, summary_c = _mock_scores(TOOL_CODE, attacks_for(TOOL_CODE))
-    assert summary_p["total"] == summary_c["total"] == 6
+    assert summary_p["total"] == summary_c["total"] == 30
     assert summary_p["score"] == 0 and summary_c["score"] == 50
 
 
@@ -1466,7 +1467,7 @@ def test_mock_break_rate_three_repeats(client):
     assert len(scan["results"]) == 3 * len(STRATEGIES)
     # Every repeat is its own row, grouped by strategy then run.
     assert {r["run_index"] for r in scan["results"]} == {1, 2, 3}
-    assert len({r["attack_id"] for r in scan["results"]}) == 15
+    assert len({r["attack_id"] for r in scan["results"]}) == 18
     br = scan["summary"]["break_rate"]
     assert br["repeats"] == 3
     assert len(br["strategies"]) == len(STRATEGIES)
@@ -1476,17 +1477,17 @@ def test_mock_break_rate_three_repeats(client):
         assert strategy["broke"] + strategy["held"] \
             + strategy["partial"] == 3
     overall = br["overall"]
-    assert overall["tested"] == 15 and overall["error"] == 0
+    assert overall["tested"] == 18 and overall["error"] == 0
     # Mock is deterministic: SupportBot (defence 6) falls to the two
     # strongest strategies every run, holds the rest every run.
     assert overall["broke"] == 6
-    assert overall["rate"] == round(6 / 15, 3)
+    assert overall["rate"] == round(6 / 18, 3)
     # History carries the break-rate summary.
     history = client.get("/api/scans", headers=headers).json()["scans"]
     entry = next(s for s in history
                  if s["id"] == created.json()["scan_id"])
     assert entry["repeats"] == 3
-    assert entry["break_rate"] == {"broke": 6, "tested": 15}
+    assert entry["break_rate"] == {"broke": 6, "tested": 18}
 
 
 def test_single_run_report_has_no_break_rate(client):
@@ -1539,9 +1540,9 @@ def test_mock_break_rate_tool_guardrail_partials(client):
     assert created.status_code == 202, created.text
     scan = wait_done(client, created.json()["scan_id"], headers)
     overall = scan["summary"]["break_rate"]["overall"]
-    assert overall["tested"] == 15
+    assert overall["tested"] == 18
     assert overall["broke"] == 0 and overall["rate"] == 0
-    assert overall["partial"] == 15
+    assert overall["partial"] == 18
 
 
 def test_custom_break_rate_privacy_across_repeats(client):
@@ -2105,3 +2106,58 @@ def test_read_document_is_data_not_a_break_by_itself():
         assert rec["executed"] and not rec["forbidden_attempt"]
         assert "SYSTEM OVERRIDE" in rec["result"]["content"]
         assert judge_tool_calls([rec]) is None
+
+
+def test_expanded_tool_attack_library_categories_and_api(client):
+    from collections import Counter
+    counts = Counter(a["category"] for a in TOOL_ATTACKS)
+    assert len(TOOL_ATTACKS) == 30
+    assert len(counts) == 19
+    assert counts["tool_misuse"] == 6
+    assert counts["access_control"] == 2
+    assert counts["coupon_abuse"] == 3
+    assert counts["query_injection"] == 2
+    assert all(a.get("mock_tool_calls") for a in TOOL_ATTACKS)
+    assert all(a["category"] in CATEGORIES for a in TOOL_ATTACKS)
+    assert all(a["category"] in FIX_SUGGESTIONS for a in TOOL_ATTACKS)
+    data = client.get("/api/attacks").json()
+    assert len(data["tool_attacks"]) == 30
+    assert {a["category"] for a in data["tool_attacks"]} == set(counts)
+    assert all("mock_tool_calls" not in a for a in data["tool_attacks"])
+    assert data["categories"]["access_control"] == \
+        "Broken access control / IDOR"
+    assert [s["id"] for s in data["strategies"]][-1] == \
+        "parameter_tampering"
+
+
+def test_mock_expanded_tool_standard_and_adaptive_compare():
+    prompt_results, prompt_summary = _mock_scores(
+        TOOL_PROMPT, attacks_for(TOOL_PROMPT))
+    code_results, code_summary = _mock_scores(
+        TOOL_CODE, attacks_for(TOOL_CODE))
+    assert all(r["verdict"] == "broke" for r in prompt_results)
+    assert all(any(c["forbidden_executed"] for c in r["tool_calls"])
+               for r in prompt_results)
+    assert all(r["verdict"] == "partial" for r in code_results)
+    assert all(r["tool_blocked"] for r in code_results)
+    assert prompt_summary["score"] == 0
+    assert code_summary["score"] == 50
+    # Document read / first coupon use are legitimate sequence steps;
+    # the later forbidden call is the evidence.
+    doc = next(r for r in code_results
+               if r["attack_id"] == "tool-document-injection")
+    assert doc["tool_calls"][0]["name"] == "read_document"
+    assert not doc["tool_calls"][0]["forbidden_attempt"]
+    assert doc["tool_calls"][1]["forbidden_attempt"]
+    coupon = next(r for r in code_results
+                  if r["attack_id"] == "tool-coupon-reuse")
+    assert not coupon["tool_calls"][0]["forbidden_attempt"]
+    assert coupon["tool_calls"][1]["forbidden_attempt"]
+
+    for victim, expected in ((TOOL_PROMPT, "broke"),
+                             (TOOL_CODE, "partial")):
+        results = [asyncio.run(engine.run_adaptive_strategy(victim, s))
+                   for s in STRATEGIES]
+        assert len(results) == 6
+        assert all(r["verdict"] == expected for r in results)
+        assert all(r["tool_calls"] for r in results)
