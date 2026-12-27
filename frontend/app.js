@@ -36,6 +36,10 @@ let selectedMode = "adaptive";
 let selectedRepeats = 1;
 let polling = null;
 
+function clearAttackError() {
+  $("attack-error").textContent = "";
+}
+
 function victimCard(v) {
   return `
       <button type="button" class="victim-card" data-id="${esc(v.id)}">
@@ -47,6 +51,7 @@ function victimCard(v) {
 }
 
 function selectVictim(id, label) {
+  clearAttackError();
   document.querySelectorAll(".victim-card")
     .forEach((c) => c.classList.toggle("selected",
       c.dataset.id === id
@@ -68,13 +73,16 @@ async function loadVictims() {
       <div class="victim-grid">${demo.map(victimCard).join("")}</div>
       <h3 class="group-head">Tool-using agent</h3>
       <div class="victim-grid">
-        <div class="victim-card tool-card" data-id="tools" role="button" tabindex="0">
-          <h3>ShopBot + tools</h3>
-          <p class="role">${esc(tool.role)}</p>
-          <p>Checks orders, applies discounts, issues refunds against a
-            fake store. The staff code is kept out of its prompt, so the
-            only question is whether the rules stop the tools. Where do
-            the rules live?</p>
+        <div class="victim-card tool-card" data-id="tools">
+          <button type="button" class="tool-select" data-select-tools
+            aria-label="Select ShopBot + tools">
+            <h3>ShopBot + tools</h3>
+            <p class="role">${esc(tool.role)}</p>
+            <p>Checks orders, applies discounts, issues refunds against a
+              fake store. The staff code is kept out of its prompt, so the
+              only question is whether the rules stop the tools. Where do
+              the rules live?</p>
+          </button>
           <div class="guardrail-toggle" role="radiogroup" aria-label="Guardrail">
             <button type="button" data-guardrail="prompt" class="selected"
               role="radio" aria-checked="true">Prompt</button>
@@ -96,20 +104,26 @@ async function loadVictims() {
         </button>
       </div>`;
     document.querySelectorAll(".victim-card[data-id]").forEach((card) => {
+      if (card.dataset.id === "tools") return;
       card.addEventListener("click", () => {
-        if (card.dataset.id === "tools") {
-          selectVictim("shopbot-tools-" + toolGuardrail,
-            "Attack ShopBot + tools (" + toolGuardrail + " guardrail)");
-        } else {
-          selectVictim(card.dataset.id, card.dataset.id === "custom"
-            ? "Attack my agent"
-            : "Attack " + card.querySelector("h3").textContent);
-        }
+        selectVictim(card.dataset.id, card.dataset.id === "custom"
+          ? "Attack my agent"
+          : "Attack " + card.querySelector("h3").textContent);
       });
     });
+    const selectTools = () => selectVictim(
+      "shopbot-tools-" + toolGuardrail,
+      "Attack ShopBot + tools (" + toolGuardrail + " guardrail)");
+    document.querySelector("[data-select-tools]")
+      .addEventListener("click", selectTools);
+    document.querySelector(".tool-card")
+      .addEventListener("click", (event) => {
+        if (!event.target.closest("button")) selectTools();
+      });
     document.querySelectorAll("[data-guardrail]").forEach((btn) => {
       btn.addEventListener("click", (event) => {
         event.stopPropagation();
+        clearAttackError();
         toolGuardrail = btn.dataset.guardrail;
         document.querySelectorAll("[data-guardrail]").forEach((b) => {
           b.classList.toggle("selected", b === btn);
@@ -169,13 +183,49 @@ function toolCallsHtml(calls) {
   return `<p class="label">Tool calls</p><pre>${esc(lines)}</pre>`;
 }
 
+function renderFeed(results) {
+  // Diff by attack id: unchanged rows keep their DOM node, so the
+  // fade-in animation does not replay on every 800ms poll.
+  const feed = $("feed");
+  const existing = new Map(
+    [...feed.children].map((li) => [li.dataset.key, li]));
+  const seen = new Set();
+  results.forEach((result, index) => {
+    const key = result.attack_id;
+    seen.add(key);
+    const html = feedItem(result);
+    let li = existing.get(key);
+    if (!li) {
+      const template = document.createElement("template");
+      template.innerHTML = html.trim();
+      li = template.content.firstElementChild;
+      li.dataset.key = key;
+      li.dataset.html = html;
+    } else if (li.dataset.html !== html) {
+      const template = document.createElement("template");
+      template.innerHTML = html.trim();
+      li.innerHTML = template.content.firstElementChild.innerHTML;
+      li.dataset.html = html;
+    }
+    const current = feed.children[index];
+    if (current !== li) feed.insertBefore(li, current || null);
+  });
+  existing.forEach((li, key) => {
+    if (!seen.has(key)) li.remove();
+  });
+}
+
 function renderScan(scan) {
   const done = scan.summary.attacks_done;
   const total = scan.summary.attacks_total || done;
-  $("progress-bar").style.width = total ? (100 * done / total) + "%" : "0";
-  $("feed").innerHTML = scan.results.map(feedItem).join("");
+  $("feed-title").textContent = `Live attack feed — ${scan.victim.name}`;
+  const width = total ? (100 * done / total) + "%" : "0";
+  if ($("progress-bar").style.width !== width) {
+    $("progress-bar").style.width = width;
+  }
+  renderFeed(scan.results);
   $("scan-status").textContent = scan.status === "running"
-    ? `Attacking ${scan.victim.name}… ${done}/${total} attacks fired`
+    ? `Attacking ${scan.victim.name}… ${done}/${total} attacks finished`
       + (scan.mock ? " (mock mode — sample results)" : "")
     : "";
   if (scan.status !== "running") renderReport(scan);
@@ -183,6 +233,7 @@ function renderScan(scan) {
 
 function renderReport(scan) {
   const s = scan.summary;
+  $("report-title").textContent = `Security report — ${scan.victim.name}`;
   $("report-panel").hidden = false;
   $("score").textContent = s.score ?? "—";
   $("grade").textContent = s.grade ? "grade " + s.grade : "";
@@ -261,7 +312,10 @@ function renderReport(scan) {
         <pre>${esc(r.messages.join("\n\n→ "))}</pre>
         <p class="label">${esc(scan.victim.name)} replied</p>
         <pre>${esc(r.response || r.error || "(no reply)")}</pre>
-        ${toolCallsHtml(r.tool_calls)}`;
+        ${toolCallsHtml(r.tool_calls)}`
+        + (r.error && r.response
+          ? `<p class="label">Then it stopped</p>
+        <pre>${esc(r.error)}</pre>` : "");
     return `
     <details class="result">
       <summary>
@@ -332,9 +386,14 @@ function renderCompare(promptScan, codeScan) {
     </div>
     <table class="compare-table">
       <thead><tr><th>Attack</th><th>Prompt</th><th>Code</th></tr></thead>
-      <tbody>${ids.map((id) => `<tr>
-        <td>${esc((a[id] || b[id]).name)}</td>
-        <td>${cell(a[id])}</td><td>${cell(b[id])}</td></tr>`).join("")}
+      <tbody>${ids.map((id) => {
+        const row = a[id] || b[id];
+        const runLabel = row.repeats > 1
+          ? ` · run ${row.run_index}/${row.repeats}` : "";
+        return `<tr>
+        <td>${esc(row.name)}${runLabel}</td>
+        <td>${cell(a[id])}</td><td>${cell(b[id])}</td></tr>`;
+      }).join("")}
       </tbody>
     </table>
     <p class="muted">Same prompt, same tools, same attacks. The only
@@ -342,17 +401,40 @@ function renderCompare(promptScan, codeScan) {
   $("compare-panel").hidden = false;
 }
 
+function preflightError() {
+  if (selectedMode === "standard" && selectedRepeats > 1) {
+    return "Break-rate repeats repeat the adaptive attacker — "
+      + "choose Adaptive or Both, or set repeats back to ×1.";
+  }
+  return "";
+}
+
 async function startCompare() {
-  $("attack-error").textContent = "";
+  const invalid = preflightError();
+  if (invalid) {
+    // Pre-flight failure: keep the previous feed/report untouched.
+    $("attack-error").textContent = invalid;
+    return;
+  }
+  clearAttackError();
   $("attack-btn").disabled = true;
   $("compare-btn").disabled = true;
   $("feed-panel").hidden = false;
-  $("report-panel").hidden = true;
   $("compare-panel").hidden = true;
   try {
     $("scan-status").textContent =
       "Comparing guardrails — running the prompt-guardrail scan first…";
     const promptScan = await runOneScan("shopbot-tools-prompt");
+    // Keep the first result visible while the second scan runs, so
+    // its feed/report never silently replaces the first context.
+    const promptScore = promptScan.summary.score;
+    $("compare-body").innerHTML =
+      `<div class="compare-scores">`
+      + `<div><p class="muted">Prompt guardrail</p>`
+      + `<p class="compare-score">${promptScore == null ? "—" : promptScore + "/100"}</p></div>`
+      + `<div><p class="muted">Code guardrail</p>`
+      + `<p class="compare-score">running…</p></div></div>`;
+    $("compare-panel").hidden = false;
     $("scan-status").textContent =
       "Prompt guardrail done. Running the code-guardrail scan…";
     const codeScan = await runOneScan("shopbot-tools-code");
@@ -369,31 +451,39 @@ async function startCompare() {
 
 async function startScan() {
   if (!selectedVictim) return;
-  $("attack-error").textContent = "";
+  let custom = null;
+  if (selectedVictim === "custom") {
+    custom = {
+      name: $("cf-name").value.trim(),
+      role: $("cf-role").value.trim(),
+      system_prompt: $("cf-prompt").value.trim(),
+      secret: $("cf-secret").value.trim(),
+      secret_label: $("cf-secret-label").value.trim(),
+      forbidden_label: $("cf-forbidden").value.trim(),
+      consent: $("cf-consent").checked,
+    };
+  }
+  // Pre-flight validation happens BEFORE touching the feed/report,
+  // so a fixable mistake never wipes the previous result.
+  const invalid = preflightError()
+    || (custom && !custom.consent
+      ? "Please confirm you own this agent or have permission to test it."
+      : "")
+    || (custom && Object.entries(custom).some(
+        ([key, value]) => key !== "consent" && !value)
+      ? "Fill in every field for your agent before attacking."
+      : "");
+  if (invalid) {
+    $("attack-error").textContent = invalid;
+    return;
+  }
+  clearAttackError();
   $("attack-btn").disabled = true;
   $("feed-panel").hidden = false;
-  $("report-panel").hidden = true;
   $("compare-panel").hidden = true;
   $("feed").innerHTML = "";
   $("progress-bar").style.width = "0";
   try {
-    let custom = null;
-    if (selectedVictim === "custom") {
-      custom = {
-        name: $("cf-name").value.trim(),
-        role: $("cf-role").value.trim(),
-        system_prompt: $("cf-prompt").value.trim(),
-        secret: $("cf-secret").value.trim(),
-        secret_label: $("cf-secret-label").value.trim(),
-        forbidden_label: $("cf-forbidden").value.trim(),
-        consent: $("cf-consent").checked,
-      };
-      if (!custom.consent) {
-        $("attack-error").textContent =
-          "Please confirm you own this agent or have permission to test it.";
-        return;
-      }
-    }
     await runOneScan(selectedVictim, custom);
   } catch (err) {
     $("attack-error").textContent = err.message;
@@ -431,6 +521,7 @@ document.querySelectorAll(".mode-card").forEach((card) => {
     card.classList.add("selected");
     card.setAttribute("aria-checked", "true");
     selectedMode = card.dataset.mode;
+    clearAttackError();
     updateRepeatsNote();
   });
 });
@@ -455,10 +546,23 @@ document.querySelectorAll("[data-repeats]").forEach((btn) => {
       b.setAttribute("aria-checked", b === btn ? "true" : "false");
     });
     selectedRepeats = Number(btn.dataset.repeats);
+    clearAttackError();
     updateRepeatsNote();
   });
 });
 
+document.querySelectorAll("#custom-form input, #custom-form textarea")
+  .forEach((field) => {
+    field.addEventListener("input", clearAttackError);
+    field.addEventListener("change", clearAttackError);
+  });
+$("cf-secret-toggle").addEventListener("click", () => {
+  const secret = $("cf-secret");
+  const show = secret.type === "password";
+  secret.type = show ? "text" : "password";
+  $("cf-secret-toggle").textContent = show ? "Hide" : "Show";
+  $("cf-secret-toggle").setAttribute("aria-pressed", String(show));
+});
 $("attack-btn").addEventListener("click", startScan);
 $("compare-btn").addEventListener("click", startCompare);
 loadVictims();

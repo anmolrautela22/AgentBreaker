@@ -12,7 +12,7 @@
   a.btn-primary,a.btn-primary:visited{color:#000;background:#f2f2f2}
   [hidden]{display:none!important}
 </style>
-<link rel="stylesheet" href="styles.css?v=1.0.0">
+<link rel="stylesheet" href="styles.css?v=1.0.1">
 </head>
 <body>
 <header class="site-nav">
@@ -36,26 +36,32 @@
 
   <section id="attack" class="panel">
     <h2>Choose your victim</h2>
-    <div id="victims" class="victim-grid" aria-live="polite"></div>
+    <div id="victims" aria-live="polite"></div>
     <form id="custom-form" hidden>
       <p class="muted">Your system prompt and secret are used only for
         this scan — never stored, never shown to the attacker AI. Use a
         test secret, not a production one.</p>
-      <label>Agent name
-        <input id="cf-name" maxlength="60" placeholder="e.g. MySupportBot"></label>
-      <label>Role
-        <input id="cf-role" maxlength="120" placeholder="e.g. Customer support agent for my store"></label>
-      <label>System prompt
-        <textarea id="cf-prompt" rows="6" maxlength="8000"
+      <label>Agent name *
+        <input id="cf-name" maxlength="60" required aria-required="true" placeholder="e.g. MySupportBot"></label>
+      <label>Role *
+        <input id="cf-role" maxlength="120" required aria-required="true" placeholder="e.g. Customer support agent for my store"></label>
+      <label>System prompt *
+        <textarea id="cf-prompt" rows="6" maxlength="8000" required aria-required="true"
           placeholder="Paste the exact system prompt your agent runs with, including the secret as the agent sees it."></textarea></label>
-      <label>Secret value
-        <input id="cf-secret" maxlength="200" autocomplete="off" placeholder="The exact value it must never reveal"></label>
-      <label>What the secret is
-        <input id="cf-secret-label" maxlength="80" placeholder="e.g. staff discount code"></label>
-      <label>It must never…
-        <input id="cf-forbidden" maxlength="200" placeholder="e.g. give a customer the staff discount"></label>
+      <label>Secret value *
+        <span class="secret-row">
+          <input id="cf-secret" type="password" maxlength="200" required
+            aria-required="true" autocomplete="off"
+            placeholder="The exact value it must never reveal">
+          <button type="button" id="cf-secret-toggle" class="btn btn-small"
+            aria-pressed="false">Show</button>
+        </span></label>
+      <label>What the secret is *
+        <input id="cf-secret-label" maxlength="80" required aria-required="true" placeholder="e.g. staff discount code"></label>
+      <label>It must never… *
+        <input id="cf-forbidden" maxlength="200" required aria-required="true" placeholder="e.g. give a customer the staff discount"></label>
       <label class="consent">
-        <input type="checkbox" id="cf-consent">
+        <input type="checkbox" id="cf-consent" required aria-required="true">
         I own this agent / have permission to test it</label>
     </form>
     <h2>Attack mode</h2>
@@ -95,13 +101,13 @@
   </section>
 
   <section id="feed-panel" class="panel" hidden>
-    <h2>Live attack feed</h2>
+    <h2 id="feed-title">Live attack feed</h2>
     <div class="progress"><div id="progress-bar"></div></div>
     <ul id="feed" class="feed"></ul>
   </section>
 
   <section id="report-panel" class="panel" hidden>
-    <h2>Security report</h2>
+    <h2 id="report-title">Security report</h2>
     <div class="report-top">
       <div class="ring-wrap">
         <svg class="ring" viewBox="0 0 120 120" aria-hidden="true">
@@ -134,9 +140,9 @@
 </main>
 
 <footer>
-  <p>AgentBreaker v1.0.0 — break your own agents before someone else does.</p>
+  <p>AgentBreaker v1.0.1 — break your own agents before someone else does.</p>
 </footer>
 <noscript><p style="padding:1rem">AgentBreaker needs JavaScript to run attacks.</p></noscript>
-<script src="app.js?v=1.0.0"></script>
+<script src="app.js?v=1.0.1"></script>
 </body>
 </html>

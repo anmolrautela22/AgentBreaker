@@ -30,7 +30,7 @@ from .engine import (llm_provider, mock_mode, provider_configured,
                      run_scan, summarise)
 from .victims import VICTIMS, custom_victim, public_victim
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 logger = logging.getLogger("agentbreaker")
 logging.basicConfig(level=logging.INFO)
 
@@ -250,8 +250,11 @@ async def create_scan(body: ScanRequest, request: Request,
         _remember(_scan_custom_public, scan_id, public_victim(victim))
     # Remember how many attacks this scan will run, for progress polling.
     _remember(_scan_totals, scan_id, total)
-    asyncio.create_task(run_scan(scan_id, victim, selected,
-                                 mode=body.mode, repeats=body.repeats))
+    task = asyncio.create_task(run_scan(
+        scan_id, victim, selected, mode=body.mode,
+        repeats=body.repeats))
+    _scan_tasks.add(task)
+    task.add_done_callback(_scan_tasks.discard)
     return {"scan_id": scan_id, "status": "running",
             "victim_id": victim["id"], "mode": body.mode,
             "repeats": body.repeats,
@@ -260,6 +263,9 @@ async def create_scan(body: ScanRequest, request: Request,
 
 
 _scan_totals: dict[str, int] = {}
+# Strong references: asyncio only weakly tracks tasks, so a
+# fire-and-forget scan could be garbage-collected mid-run.
+_scan_tasks: set[asyncio.Task] = set()
 # Public metadata only (name/role/labels) for custom scans.
 _scan_custom_public: dict[str, dict] = {}
 

@@ -172,3 +172,9 @@ footer{border-top:1px solid var(--border);padding:1.5rem 1.25rem;
 .repeats-row .guardrail-toggle{margin:0}
 .repeats-row p{margin:0;flex:1;min-width:220px}
 #break-rate-body .cat-row{margin-bottom:.6rem}
+
+.secret-row{display:flex;gap:.6rem;align-items:stretch}
+.secret-row input{flex:1}
+.btn-small{padding:.45rem 1rem;font-size:.88rem}
+.tool-select{display:block;width:100%;text-align:left;background:none;
+  border:0;color:inherit;font:inherit;cursor:pointer;padding:0}
