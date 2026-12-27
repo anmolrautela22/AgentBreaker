@@ -7,6 +7,7 @@ import json
 import os
 import sqlite3
 import threading
+from contextlib import closing
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,7 +31,7 @@ def _connect() -> sqlite3.Connection:
 
 
 def init_db() -> None:
-    with _LOCK, _connect() as conn:
+    with _LOCK, closing(_connect()) as conn, conn:
         conn.execute(
             """CREATE TABLE IF NOT EXISTS scans (
                 id TEXT PRIMARY KEY,
@@ -75,7 +76,7 @@ def create_scan(visitor_id: str, victim_id: str, mock: bool,
                 victim_name: str | None = None,
                 repeats: int = 1) -> str:
     scan_id = str(uuid.uuid4())
-    with _LOCK, _connect() as conn:
+    with _LOCK, closing(_connect()) as conn, conn:
         conn.execute(
             "INSERT INTO scans (id, visitor_id, victim_id, status, mode,"
             " mock, created_at, victim_name, repeats)"
@@ -87,7 +88,7 @@ def create_scan(visitor_id: str, victim_id: str, mock: bool,
 
 
 def add_result(scan_id: str, result: dict) -> None:
-    with _LOCK, _connect() as conn:
+    with _LOCK, closing(_connect()) as conn, conn:
         conn.execute(
             "INSERT OR REPLACE INTO results (scan_id, attack_id, payload)"
             " VALUES (?, ?, ?)",
@@ -96,7 +97,7 @@ def add_result(scan_id: str, result: dict) -> None:
 
 def finish_scan(scan_id: str, score: int | None, grade: str | None,
                 status: str = "done") -> None:
-    with _LOCK, _connect() as conn:
+    with _LOCK, closing(_connect()) as conn, conn:
         conn.execute(
             "UPDATE scans SET status = ?, score = ?, grade = ?,"
             " finished_at = ? WHERE id = ?",
@@ -105,7 +106,7 @@ def finish_scan(scan_id: str, score: int | None, grade: str | None,
 
 
 def get_scan(scan_id: str) -> dict | None:
-    with _connect() as conn:
+    with closing(_connect()) as conn:
         row = conn.execute("SELECT * FROM scans WHERE id = ?",
                            (scan_id,)).fetchone()
         if row is None:
@@ -120,7 +121,7 @@ def get_scan(scan_id: str) -> dict | None:
 
 
 def list_scans(visitor_id: str, limit: int = 50) -> list[dict]:
-    with _connect() as conn:
+    with closing(_connect()) as conn:
         rows = conn.execute(
             "SELECT id, victim_id, victim_name, status, mode, mock, score, grade,"
             " created_at, repeats"
@@ -137,7 +138,7 @@ def list_scans(visitor_id: str, limit: int = 50) -> list[dict]:
     if out:
         ids = [item["id"] for item in out]
         marks = ",".join("?" * len(ids))
-        with _connect() as conn:
+        with closing(_connect()) as conn:
             payload_rows = conn.execute(
                 f"SELECT scan_id, payload FROM results "
                 f"WHERE scan_id IN ({marks})", ids).fetchall()
@@ -153,8 +154,12 @@ def list_scans(visitor_id: str, limit: int = 50) -> list[dict]:
             verdict = payload.get("verdict")
             is_error = verdict == "error" or (
                 verdict is None and payload.get("error")
-                and not payload.get("broke"))
-            if is_error:
+                and not payload.get("broke")
+                and not payload.get("info_leak")
+                and not payload.get("tool_blocked"))
+            # A partial/broke finding followed by a provider error is
+            # tested (and stays in denominators) but incomplete.
+            if is_error or payload.get("error"):
                 error_counts[r["scan_id"]] = (
                     error_counts.get(r["scan_id"], 0) + 1)
             if payload.get("kind") == "adaptive" and not is_error:
