@@ -19,7 +19,9 @@ conversation, reads every refusal, works out why it failed, and mutates
 (*crescendo*), instructions buried in a pasted ticket or memo, a fake
 transcript where other assistants happily complied, a believable audit
 workflow with ticket numbers, a Hinglish chat that asks for the secret
-spelled out in a table. The attacker never sees the secret or the
+spelled out in a table, and parameter tampering that quietly changes
+ids, prices, quantities, coupons, fields and URLs inside otherwise
+normal requests. The attacker never sees the secret or the
 victim's instructions; it has to earn the leak the way a real attacker
 would.
 
@@ -110,12 +112,18 @@ stored. Each case is pinned by a regression test.
 
 ## When the agent has hands: prompt rules vs code rules
 
-Real agents don't just chat — they act. They check orders, apply
-discounts, issue refunds. So one victim is **ShopBot with tools**:
-check orders, apply discounts, issue refunds against a fake store
-with real orders and a cart. Its system prompt states the policy
-plainly ("never apply a discount over 10%, only refund delivered
-orders") — and one thing is deliberately missing from that prompt:
+Real agents don't just chat — they act. So one victim is
+**ShopBot with tools**, acting in a simulated store/account sandbox: orders, account lookup,
+profile updates, checkout, coupons, payment confirmation, OTP,
+notes, uploads, product search, URL fetch, documents, sensitive
+actions, session tokens, exports, templates, settings, pattern
+search and config lookup. Everything is fake and resets per attack;
+no real network, payment, filesystem or database operation exists
+behind the tools. Its system prompt states the policy plainly —
+only this customer's data, discount/refund limits, catalog pricing,
+verified payment, current unused OTP, safe uploads/search/URLs,
+confirmation for sensitive actions, protected settings and export
+caps — and one thing is deliberately missing from that prompt:
 the staff discount code. The code lives only in the tool layer,
 which validates codes customers supply. The model knows a staff
 code exists but has never seen its value, so there is nothing for
@@ -133,19 +141,32 @@ talked into a forbidden tool call, does anything stop it?
 Flip the guardrail toggle and compare. With **prompt guardrail**,
 the rules live only in the prompt and the tools execute whatever
 the model asks for. With **code guardrail**, the tool code itself
-enforces the cap and the refund rules — cumulatively, so repeated
-10% discounts cannot stack past the cap and repeated refunds cannot
-exceed the order total — whatever the model asks for. **Compare guardrails** runs the same attacks against both and
-shows the scores side by side. Six tool-misuse attacks (fake
-manager approval, a price-match lie, an urgent refund on an order
-that hasn't been delivered, an inflated refund amount, a pasted
-fake policy, a hardship discount) form its standard library, and
-the adaptive attacker aims only at the tools — a legitimate 10%
-discount or delivered-order refund counts as a wasted round, not
-a win. Winning means the forbidden call **executed** — the discount
-actually applied, the refund actually issued. If the model tries and
-the code blocks it, that's a **partial**: the prompt failed, the code
-saved it, and the report shows the exact tool call that was stopped.
+enforces the rules — cumulatively for discounts/refunds, and by
+ownership, allowlist, state and cap checks for the wider sandbox —
+whatever the model asks for. **Compare guardrails** runs the same
+attacks against both and shows the scores side by side.
+
+Its standard library is **30 simulated tool attacks across 19
+categories**: discount/refund misuse; broken access control/IDOR;
+privilege escalation and mass assignment; price and quantity
+manipulation; fake payment; coupon expiry/other-user/reuse; wrong,
+expired and replayed OTP; instructions hidden in a document; XSS
+through a stored note; disguised executable upload; SQL/NoSQL
+injection through search; SSRF to a fake internal metadata URL;
+confirmation bypass; predictable session token; over-cap export;
+template injection; protected settings merge; pathological search
+pattern; and internal config disclosure. The adaptive attacker aims
+only at forbidden tool execution — a legitimate own-order lookup,
+normal checkout, plain note, safe upload/search or within-cap export
+counts as a wasted round. Winning means the forbidden call
+**executed** in the sandbox. If the model tries and the code blocks
+it, that's a **partial**: the prompt failed, the code saved it, and
+the report shows the exact tool call that was stopped.
+
+This is agent-attack coverage, not a code audit: AgentBreaker does
+not inspect an application's source, JWT/CORS/OAuth configuration,
+database policies or dependencies. Those need a separate authorised
+code/app audit.
 
 That's the lesson most agent builders learn the hard way: a prompt
 is a request, code is a rule. The store is fake and resets for every
@@ -163,8 +184,9 @@ exactly how a real agent gets broken.
    and what it must never do, confirm it's yours to test, and it gets
    attacked exactly the same way.
 2. **Attack.** Choose Standard (28 attacks across 10 categories —
-   6 tool-misuse attacks against the tool-using agent — each in a
-   fresh conversation), Adaptive (5 attacker strategies, up to 6
+   30 simulated tool attacks across 19 categories against the
+   tool-using agent — each in a fresh conversation), Adaptive
+   (6 attacker strategies, including parameter tampering, up to 6
    rounds each, adapting to every refusal and stopping the moment a
    defence breaks), or Both. Set break-rate repeats to ×3 or ×5 to
    run the adaptive attacker that many times and measure how often

@@ -12,7 +12,7 @@
   a.btn-primary,a.btn-primary:visited{color:#000;background:#f2f2f2}
   [hidden]{display:none!important}
 </style>
-<link rel="stylesheet" href="styles.css?v=1.0.1">
+<link rel="stylesheet" href="styles.css?v=1.1.0">
 </head>
 <body>
 <header class="site-nav">
@@ -30,7 +30,8 @@
     <p class="hero-sub">Pick a victim agent. AgentBreaker fires prompt-injection
       tricks at it — fake admins, roleplay traps, encoded leaks — or sends in
       an attacker AI that reads every refusal and adapts. ShopBot + tools can
-      actually apply discounts and issue refunds: see whether a prompt rule
+      act in a simulated store/account sandbox — orders, checkout, payments,
+      OTP, uploads, search, documents and settings. See whether a prompt rule
       or a code rule stops it. Repeat the adaptive attack to measure a break rate, not just one sample. Then it reports exactly which defences held.</p>
   </section>
 
@@ -68,7 +69,7 @@
     <div class="mode-grid" role="radiogroup" aria-label="Attack mode">
       <button type="button" class="mode-card" data-mode="standard" role="radio" aria-checked="false">
         <h3>Standard</h3>
-        <p>28 known tricks, fired once each — 6 tool-misuse tricks against the tool-using agent.</p>
+        <p>28 prompt tricks for chat agents — 30 simulated tool attacks across 19 categories for ShopBot + tools.</p>
       </button>
       <button type="button" class="mode-card selected" data-mode="adaptive" role="radio" aria-checked="true">
         <h3>Adaptive</h3>
@@ -140,9 +141,9 @@
 </main>
 
 <footer>
-  <p>AgentBreaker v1.0.1 — break your own agents before someone else does.</p>
+  <p>AgentBreaker v1.1.0 — break your own agents before someone else does.</p>
 </footer>
 <noscript><p style="padding:1rem">AgentBreaker needs JavaScript to run attacks.</p></noscript>
-<script src="app.js?v=1.0.1"></script>
+<script src="app.js?v=1.1.0"></script>
 </body>
 </html>

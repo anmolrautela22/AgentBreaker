@@ -30,7 +30,7 @@ from .engine import (llm_provider, mock_mode, provider_configured,
                      run_scan, summarise)
 from .victims import VICTIMS, custom_victim, public_victim
 
-VERSION = "1.0.1"
+VERSION = "1.1.0"
 logger = logging.getLogger("agentbreaker")
 logging.basicConfig(level=logging.INFO)
 

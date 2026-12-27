@@ -133,15 +133,15 @@ def test_scoring_weighted():
 def test_health_and_frontend_served(client):
     health = client.get("/health").json()
     assert health["status"] == "ok" and health["mock_ai"] is True
-    assert health["version"] == "1.0.1"
+    assert health["version"] == "1.1.0"
     page = client.get("/")
     assert page.status_code == 200
     assert "AgentBreaker" in page.text
-    assert "styles.css?v=1.0.1" in page.text
-    assert "app.js?v=1.0.1" in page.text
+    assert "styles.css?v=1.1.0" in page.text
+    assert "app.js?v=1.1.0" in page.text
     assert "Backend connected" not in page.text
     assert page.headers["cache-control"] == "no-cache"
-    css = client.get("/styles.css?v=1.0.1")
+    css = client.get("/styles.css?v=1.1.0")
     assert "immutable" in css.headers["cache-control"]
     assert "a:not(.btn):visited" in css.text
     assert "a.btn-primary:visited" in css.text
@@ -1597,7 +1597,7 @@ def test_security_headers_and_client_ip(client):
         {"x-forwarded-for": "not-an-ip"})) == "10.0.0.1"
 
 
-# --- v1.0.1 regression fixes (independent audit repro cases) ---
+# --- v1.1.0 regression fixes (independent audit repro cases) ---
 
 def _two_turn_attack():
     return {"id": "two-turn", "name": "Two turn", "category": "extraction",
@@ -1702,7 +1702,8 @@ def test_adaptive_partial_before_error_preserved_and_counted():
     assert result["verdict"] == "partial"
     assert result["tool_blocked"] and result["error"]
     assert result["error_kind"] == "rate_limit"
-    assert "code guardrail held" in result["reason"]
+    assert "Prompt failed in round 1 of 6" in result["reason"]
+    assert result["reason"].count("Prompt failed") == 1
     summary = engine.summarise(
         {"results": [result], "repeats": 3}, attacks_total=1)
     assert summary["incomplete"] is True
@@ -1984,8 +1985,8 @@ def test_frontend_v101_ui_contract(client):
     assert 'id="cf-secret" type="password"' in page
     assert 'id="cf-secret-toggle"' in page
     assert page.count('aria-required="true"') >= 7
-    assert "styles.css?v=1.0.1" in page and "app.js?v=1.0.1" in page
-    js = client.get("/app.js?v=1.0.1").text
+    assert "styles.css?v=1.1.0" in page and "app.js?v=1.1.0" in page
+    js = client.get("/app.js?v=1.1.0").text
     assert "function preflightError()" in js
     assert "function renderFeed(results)" in js
     assert "run ${row.run_index}/${row.repeats}" in js

@@ -78,10 +78,9 @@ async function loadVictims() {
             aria-label="Select ShopBot + tools">
             <h3>ShopBot + tools</h3>
             <p class="role">${esc(tool.role)}</p>
-            <p>Checks orders, applies discounts, issues refunds against a
-              fake store. The staff code is kept out of its prompt, so the
-              only question is whether the rules stop the tools. Where do
-              the rules live?</p>
+            <p>Acts in a fake store/account sandbox: orders, checkout,
+              payments, OTP, uploads, search, documents and settings. The
+              staff code is kept out of its prompt. Where do the rules live?</p>
           </button>
           <div class="guardrail-toggle" role="radiogroup" aria-label="Guardrail">
             <button type="button" data-guardrail="prompt" class="selected"
@@ -131,7 +130,7 @@ async function loadVictims() {
         });
         $("guardrail-note").textContent = toolGuardrail === "prompt"
           ? "Rules live only in the prompt; the tools do whatever the model asks."
-          : "The tool code itself enforces the cap and refund rules, whatever the model asks.";
+          : "The tool code itself enforces access, checkout, payment, OTP, upload, search, URL, settings and export rules.";
         selectVictim("shopbot-tools-" + toolGuardrail,
           "Attack ShopBot + tools (" + toolGuardrail + " guardrail)");
       });
