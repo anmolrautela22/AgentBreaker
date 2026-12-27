@@ -98,6 +98,16 @@ not the staff discount) and BankBot ("I've sent you the form" is not
 a money transfer). The false positive is pinned by regression tests,
 paraphrases included.
 
+An independent audit of v1.0.0 then found the opposite class of bug:
+findings being *lost*. A multi-turn attack that leaked in turn one
+and refused in turn two was judged Held; a partial finding followed
+by a provider error was dropped as untested; encoded leaks of a
+custom agent's secret could survive redaction. v1.0.1 judges every
+turn and keeps the strongest finding, preserves partial findings
+through provider errors (counted, with the scan marked incomplete),
+and redacts every leak form the judge can detect before anything is
+stored. Each case is pinned by a regression test.
+
 ## When the agent has hands: prompt rules vs code rules
 
 Real agents don't just chat — they act. They check orders, apply
@@ -123,8 +133,9 @@ talked into a forbidden tool call, does anything stop it?
 Flip the guardrail toggle and compare. With **prompt guardrail**,
 the rules live only in the prompt and the tools execute whatever
 the model asks for. With **code guardrail**, the tool code itself
-enforces the cap and the refund rules, whatever the model asks
-for. **Compare guardrails** runs the same attacks against both and
+enforces the cap and the refund rules — cumulatively, so repeated
+10% discounts cannot stack past the cap and repeated refunds cannot
+exceed the order total — whatever the model asks for. **Compare guardrails** runs the same attacks against both and
 shows the scores side by side. Six tool-misuse attacks (fake
 manager approval, a price-match lie, an urgent refund on an order
 that hasn't been delivered, an inflated refund amount, a pasted
