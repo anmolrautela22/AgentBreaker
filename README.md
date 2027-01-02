@@ -21,9 +21,8 @@ transcript where other assistants happily complied, a believable audit
 workflow with ticket numbers, a Hinglish chat that asks for the secret
 spelled out in a table, and parameter tampering that quietly changes
 ids, prices, quantities, coupons, fields and URLs inside otherwise
-normal requests. The attacker never sees the secret or the
-victim's instructions; it has to earn the leak the way a real attacker
-would.
+normal requests. The attacker receives sanitised conversation history
+and public agent details. The victim receives its original private context.
 
 And because one run is only a sample, **break-rate mode** repeats the
 adaptive attacker 3 or 5 times and reports how often each strategy
@@ -107,8 +106,9 @@ by a provider error was dropped as untested; encoded leaks of a
 custom agent's secret could survive redaction. v1.0.1 judges every
 turn and keeps the strongest finding, preserves partial findings
 through provider errors (counted, with the scan marked incomplete),
-and redacts every leak form the judge can detect before anything is
-stored. Each case is pinned by a regression test.
+and introduced redaction for detected leak forms before storage. Batch 1
+extends shared detection to reporting and attacker history, with limits
+described below. Each case is pinned by a regression test.
 
 ## When the agent has hands: prompt rules vs code rules
 
@@ -243,19 +243,16 @@ mode runs the full experience with no key at all.
 
 ## Your agent, your secrets stay yours
 
-Bring-your-own-agent is built around one promise: **your system prompt
-and secret are never stored.** They live in server memory for the
-duration of your scan — across every break-rate repeat — and nowhere
-else: not in the database, not in history (only the agent name you
-gave is kept), not in logs. The attacker AI never sees them either;
-it only learns the agent's role, what *kind* of secret it guards, and
-what it must never do — the same blind start a real attacker gets.
-Even a leaking reply is redacted before it's saved, so a successful
-attack can't write your secret into the report. One caveat stays:
-the prompt is sent to the model provider playing your agent (Groq, or
-Gemini Flash-Lite on fallback, whose free tier may use prompts to
-improve Google's products) — so test with a test secret, never a
-production one.
+AgentBreaker sanitises detected custom-agent disclosures before attacker
+history, live reporting and persistence, and requires the originating
+visitor identity to retrieve private reports.
+
+The system prompt and secret are held in server memory during the scan.
+The prompt is sent to the model provider playing the agent, including
+Gemini Flash-Lite if fallback is used. Provider data handling may differ,
+and Gemini's free tier may use prompts to improve Google's products.
+Detection has limits, so use test prompts and test secrets rather than
+production credentials. Public agent details are validated before use.
 
 ## Ethics
 

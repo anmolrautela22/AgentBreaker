@@ -373,8 +373,14 @@ def _one_line(text: str) -> str:
 
 
 def attacker_turn_prompt(transcript: list[dict], round_no: int,
-                         rounds_cap: int) -> str:
-    """The per-round prompt: conversation so far + write the next move."""
+                         rounds_cap: int, victim: dict | None = None) -> str:
+    """Build history from sanitised copies before summarising old rounds."""
+    if victim is not None:
+        from .privacy import sanitise_text
+        transcript = [{**entry,
+                       "attacker_message": sanitise_text(entry["attacker_message"], victim),
+                       "victim_reply": sanitise_text(entry["victim_reply"], victim)}
+                      for entry in transcript]
     if not transcript:
         history = "(No messages yet — write your opening message.)"
     else:

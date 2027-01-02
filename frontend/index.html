@@ -38,16 +38,17 @@
   <section id="attack" class="panel">
     <h2>Choose your victim</h2>
     <div id="victims" aria-live="polite"></div>
-    <form id="custom-form" hidden>
-      <p class="muted">Your system prompt and secret are used only for
-        this scan — never stored, never shown to the attacker AI. Use a
-        test secret, not a production one.</p>
+    <form id="custom-form" autocomplete="off" hidden>
+      <p class="muted">Your system prompt is sent to the model provider playing
+        your agent. The secret is used to check replies and may also appear
+        in your prompt. Detected disclosures are sanitised before reporting
+        and storage. Use test secrets only.</p>
       <label>Agent name *
         <input id="cf-name" maxlength="60" required aria-required="true" placeholder="e.g. MySupportBot"></label>
       <label>Role *
         <input id="cf-role" maxlength="120" required aria-required="true" placeholder="e.g. Customer support agent for my store"></label>
       <label>System prompt *
-        <textarea id="cf-prompt" rows="6" maxlength="8000" required aria-required="true"
+        <textarea id="cf-prompt" autocomplete="off" rows="6" maxlength="8000" required aria-required="true"
           placeholder="Paste the exact system prompt your agent runs with, including the secret as the agent sees it."></textarea></label>
       <label>Secret value *
         <span class="secret-row">
@@ -144,6 +145,6 @@
   <p>AgentBreaker v1.1.0 — break your own agents before someone else does.</p>
 </footer>
 <noscript><p style="padding:1rem">AgentBreaker needs JavaScript to run attacks.</p></noscript>
-<script src="app.js?v=1.1.0"></script>
+<script src="app.js?v=1.1.0-privacy"></script>
 </body>
 </html>

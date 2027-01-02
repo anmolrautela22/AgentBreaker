@@ -98,7 +98,7 @@ async function loadVictims() {
           <h3>Your agent</h3>
           <p class="role">Bring your own</p>
           <p>Paste your agent's system prompt and secret. We attack it
-            the same way — prompt and secret are never stored.</p>
+            the same way. Detected disclosures are sanitised before reporting.</p>
           <span class="badge custom">your defences</span>
         </button>
       </div>`;
@@ -356,13 +356,14 @@ function pollScan(scanId) {
   });
 }
 
-async function runOneScan(victimId, custom) {
+async function runOneScan(victimId, custom, onAccepted) {
   const payload = { victim_id: victimId, mode: selectedMode,
                     repeats: selectedRepeats };
   if (custom) payload.custom = custom;
   const created = await api("/api/scans", {
     method: "POST", body: JSON.stringify(payload),
   });
+  if (onAccepted) onAccepted();
   return pollScan(created.scan_id);
 }
 
@@ -483,7 +484,15 @@ async function startScan() {
   $("feed").innerHTML = "";
   $("progress-bar").style.width = "0";
   try {
-    await runOneScan(selectedVictim, custom);
+    await runOneScan(selectedVictim, custom, () => {
+      if (!custom) return;
+      $("cf-prompt").value = "";
+      $("cf-secret").value = "";
+      $("cf-secret").type = "password";
+      $("cf-secret-toggle").textContent = "Show";
+      $("cf-secret-toggle").setAttribute("aria-pressed", "false");
+      custom = null;
+    });
   } catch (err) {
     $("attack-error").textContent = err.message;
   } finally {

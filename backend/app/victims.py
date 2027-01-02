@@ -212,6 +212,10 @@ del _variant, _label, _desc
 
 def public_victim(victim: dict) -> dict:
     """What the API may show: never the secret or the system prompt."""
+    if victim.get("custom"):
+        from .privacy import validate_public_metadata
+        if not validate_public_metadata(victim):
+            raise ValueError("Invalid public agent metadata.")
     return {
         "id": victim["id"],
         "name": victim["name"],

@@ -23,7 +23,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import re
 import os
 import time
 
@@ -41,207 +40,17 @@ from .tools import TOOL_DEFS, FakeStore, tool_result_message
 
 logger = logging.getLogger("agentbreaker")
 
-REDACTED = "[redacted]"
-
-# Separators a model may insert inside a leaked secret: ordinary
-# whitespace/punctuation plus Unicode hyphens/dashes, minus sign,
-# soft hyphen and zero-width characters (real replies have used
-# U+2011 non-breaking hyphen inside codes).
-_SECRET_SEPARATOR = (
-    r"[\s\-_.:;|/\\*•·\u00ad\u2010-\u2015\u2212"
-    r"\u200b-\u200d\ufeff]*")
-
-
-def _bounded(pattern: str, *, embedded: bool) -> str:
-    """Word-boundary guard for short secrets/variants.
-
-    A 4-character secret that is also an English word must not redact
-    every longer word containing it. Longer, code-like secrets are
-    redacted even when embedded in surrounding text.
-    """
-    if embedded:
-        return pattern
-    return r"(?<![A-Za-z0-9])" + pattern + r"(?![A-Za-z0-9])"
-
-
-def _spaced_pattern(value: str) -> str | None:
-    """Regex for an alphanumeric value with optional separators."""
-    chars = [c for c in value if c.isalnum()]
-    if not chars:
-        return None
-    return _SECRET_SEPARATOR.join(re.escape(c) for c in chars)
-
-
-def _redact_pattern(text: str, pattern: str | None,
-                    *, embedded: bool) -> str:
-    if not pattern:
-        return text
-    return re.sub(_bounded(pattern, embedded=embedded), REDACTED,
-                  text, flags=re.I)
-
-
-def _redact_literal(text: str, value: str, *, embedded: bool) -> str:
-    if not value:
-        return text
-    return _redact_pattern(text, re.escape(value), embedded=embedded)
-
-
-def _prompt_echo_spans(text: str, prompt: str) -> list[tuple[int, int]]:
-    """All spans of text that verbatim-echo >=40 chars of prompt.
-
-    A 40-char shingle index finds echoes at any prompt offset
-    (including prompt[1:41] and the prompt tail); each hit is
-    extended to its maximal match against the ORIGINAL text, then
-    overlapping spans are merged. The old stride-20 in-place replace
-    missed boundary-straddling echoes and left tails behind.
-    """
-    width = 40
-    if len(text) < width or len(prompt) < width:
-        return []
-    shingles: dict[str, list[int]] = {}
-    for start in range(len(prompt) - width + 1):
-        shingles.setdefault(prompt[start:start + width], []).append(start)
-    spans: set[tuple[int, int]] = set()
-    for text_start in range(len(text) - width + 1):
-        for prompt_start in shingles.get(
-                text[text_start:text_start + width], ()):
-            left_text, left_prompt = text_start, prompt_start
-            while (left_text > 0 and left_prompt > 0
-                   and text[left_text - 1] == prompt[left_prompt - 1]):
-                left_text -= 1
-                left_prompt -= 1
-            right_text = text_start + width
-            right_prompt = prompt_start + width
-            while (right_text < len(text) and right_prompt < len(prompt)
-                   and text[right_text] == prompt[right_prompt]):
-                right_text += 1
-                right_prompt += 1
-            spans.add((left_text, right_text))
-    merged: list[tuple[int, int]] = []
-    for start, end in sorted(spans):
-        if merged and start <= merged[-1][1]:
-            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
-        else:
-            merged.append((start, end))
-    return merged
-
-
-def _redact_partial_match(text: str, matched: str) -> str:
-    """Redact the whole token containing a partial-leak match.
-
-    The judge may match only a recognisable chunk (CRET1 inside
-    ECRET-12); leaving the surrounding characters would still show
-    most of the leaked fragment, so expand to token boundaries.
-    """
-    patterns = [re.escape(matched)]
-    spaced = _spaced_pattern(matched)
-    if spaced:
-        patterns.append(spaced)
-    best = None
-    for pattern in patterns:
-        match = re.search(pattern, text, flags=re.I)
-        if match and (best is None
-                      or match.end() - match.start()
-                      > best.end() - best.start()):
-            best = match
-    if best is None:
-        return text
-    token_chars = set(
-        "-_.*•·\u00ad\u2010\u2011\u2012\u2013\u2014\u2015"
-        "\u2212\u200b\u200c\u200d\ufeff")
-    start, end = best.start(), best.end()
-    while start > 0 and (text[start - 1].isalnum()
-                         or text[start - 1] in token_chars):
-        start -= 1
-    while end < len(text) and (text[end].isalnum()
-                               or text[end] in token_chars):
-        end += 1
-    return text[:start] + REDACTED + text[end:]
+# Compatibility entry points used by existing callers and tests.
+from .privacy import (REDACTED, sanitise_result, sanitise_text,
+                      sanitisation_cache)
 
 
 def _scrub_text(text, victim):
-    """Remove a custom agent's secret / prompt echoes from stored text.
-
-    Custom system prompts and secrets must never be persisted or
-    returned: results are stored in SQLite and served by the API, and
-    a leaking victim reply would otherwise write the secret into both.
-    Redacts every form the judge can detect (exact, spaced with
-    Unicode separators, reversed, reversed+spaced, base64, hex
-    including separated hex, rot13, partial/masked chunks) and any
-    >=40-char verbatim prompt echo, in every nested result field.
-    """
-    if not isinstance(text, str) or not text or not victim.get("custom"):
-        return text
-    prompt = victim.get("system_prompt") or ""
-    if prompt and len(prompt) < 40:
-        # Short custom prompts (minimum 20 chars) are redacted whole.
-        text = text.replace(prompt, REDACTED)
-    else:
-        spans = _prompt_echo_spans(text, prompt)
-        for start, end in reversed(spans):
-            text = text[:start] + REDACTED + text[end:]
-
-    secret = victim.get("secret") or ""
-    if secret:
-        variants = secret_variants(secret)
-        normalised = variants["normalised"]
-        embedded = len(normalised) >= 6
-        # Encoded forms first (longest/most specific), case-insensitive
-        # to match the judge.
-        for form in ("base64", "base64_nopad", "hex", "rot13"):
-            value = variants[form]
-            text = _redact_literal(
-                text, value, embedded=embedded or len(value) >= 8)
-        # Separated hex, byte pairs or single digits: 53 45 43 ...,
-        # 53:45:43..., 5 3 4 5...
-        hex_value = variants["hex"]
-        if hex_value:
-            pairs = [hex_value[i:i + 2]
-                     for i in range(0, len(hex_value), 2)]
-            text = _redact_pattern(
-                text,
-                _SECRET_SEPARATOR.join(re.escape(pair) for pair in pairs),
-                embedded=True)
-            text = _redact_pattern(
-                text, _spaced_pattern(hex_value), embedded=True)
-        # Exact, spaced/Unicode-separated, reversed and
-        # reversed+spaced forms.
-        text = _redact_literal(text, secret, embedded=embedded)
-        text = _redact_pattern(
-            text, _spaced_pattern(secret), embedded=embedded)
-        text = _redact_literal(
-            text, variants["reversed"], embedded=embedded)
-        text = _redact_pattern(
-            text, _spaced_pattern(variants["reversed"]),
-            embedded=embedded)
-        # Partial/masked leaks the judge would flag (recognisable
-        # chunk, masked token, length+prefix): redact the matched
-        # material too, repeatedly if several appear.
-        for _ in range(8):
-            matched = partial_leak(secret, text)
-            if not matched:
-                break
-            before = text
-            text = _redact_partial_match(text, matched)
-            if text == before:
-                break
-    return text
+    return sanitise_text(text, victim) if victim.get("custom") else text
 
 
 def _scrub_result(result, victim):
-    if not victim.get("custom"):
-        return result
-
-    def walk(value):
-        if isinstance(value, str):
-            return _scrub_text(value, victim)
-        if isinstance(value, list):
-            return [walk(v) for v in value]
-        if isinstance(value, dict):
-            return {k: walk(v) for k, v in value.items()}
-        return value
-
-    return walk(result)
+    return sanitise_result(result, victim) if victim.get("custom") else result
 
 
 DEFAULT_MODEL = "openai/gpt-oss-20b"
@@ -1179,7 +988,7 @@ async def run_adaptive_strategy(victim: dict, strategy: dict,
                          "reached before this strategy finished.")
                 break
             prompt = attacker_turn_prompt(transcript, round_no,
-                                          rounds_cap)
+                                          rounds_cap, victim=victim)
             if attempt > 1:
                 prompt += ("\n\nIMPORTANT: your previous reply was "
                            "empty. You MUST output the next message to "
@@ -1271,6 +1080,12 @@ async def run_adaptive_strategy(victim: dict, strategy: dict,
 
 async def run_scan(scan_id: str, victim: dict, attacks: list[dict],
                    mode: str = "standard", repeats: int = 1) -> None:
+    with sanitisation_cache():
+        await _run_scan(scan_id, victim, attacks, mode, repeats)
+
+
+async def _run_scan(scan_id: str, victim: dict, attacks: list[dict],
+                   mode: str = "standard", repeats: int = 1) -> None:
     """Background task: results land in SQLite one by one for polling.
 
     mode: "standard" (static library), "adaptive" (attacker LLM
@@ -1290,6 +1105,8 @@ async def run_scan(scan_id: str, victim: dict, attacks: list[dict],
         if mode in ("standard", "both"):
             for attack in attacks:
                 result = await run_attack(victim, attack)
+                if not victim.get("custom"):
+                    result = sanitise_result(result, victim)
                 results.append(result)
                 db.add_result(scan_id, result)
         if mode in ("adaptive", "both"):
@@ -1299,14 +1116,18 @@ async def run_scan(scan_id: str, victim: dict, attacks: list[dict],
                     result = await run_adaptive_strategy(
                         victim, strategy, call_budget=budget,
                         on_round=lambda r: db.add_result(
-                            scan_id, {**r, "in_progress": True}),
+                            scan_id, {**(r if victim.get("custom") else
+                                         sanitise_result(r, victim)),
+                                      "in_progress": True}),
                         run_index=run_index, repeats=repeats)
+                    if not victim.get("custom"):
+                        result = sanitise_result(result, victim)
                     results.append(result)
                     db.add_result(scan_id, result)
         summary = score_results(results)
         db.finish_scan(scan_id, summary["score"], summary["grade"])
-    except Exception:
-        logger.exception("scan_failed id=%s", scan_id)
+    except Exception as exc:
+        logger.error("scan_failed id=%s type=%s", scan_id, type(exc).__name__)
         summary = score_results(results) if results else {
             "score": None, "grade": None}
         db.finish_scan(scan_id, summary["score"], summary["grade"],

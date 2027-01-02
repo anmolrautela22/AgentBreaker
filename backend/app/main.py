@@ -17,12 +17,14 @@ from collections import defaultdict, deque
 from pathlib import Path
 
 from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import db
+from .privacy import validate_public_metadata
 from .adaptive import STRATEGIES, public_strategy
 from .attacks import (ALL_ATTACKS, ATTACKS, ATTACKS_BY_ID, CATEGORIES,
                       TOOL_ATTACKS, attacks_for, public_attack)
@@ -51,7 +53,8 @@ async def log_requests(request: Request, call_next):
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "no-referrer")
     logger.info(json.dumps({
-        "method": request.method, "path": request.url.path,
+        "method": request.method,
+        "path": getattr(request.scope.get("route"), "path", "<unmatched>"),
         "status": response.status_code,
         "latency_ms": round((time.perf_counter() - started) * 1000)}))
     return response
@@ -59,9 +62,16 @@ async def log_requests(request: Request, call_next):
 
 @app.exception_handler(Exception)
 async def unhandled(_request: Request, exc: Exception):
-    logger.exception("unhandled_error")
+    logger.error("unhandled_error type=%s", type(exc).__name__)
     return JSONResponse(status_code=500, content={
         "detail": "Something went wrong on our side. Please try again."})
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid_request(_request: Request, _exc: RequestValidationError):
+    # Framework validation details can contain the original private input.
+    return JSONResponse(status_code=422, content={
+        "detail": "Invalid request. Check the supplied fields."})
 
 
 db.init_db()
@@ -144,7 +154,11 @@ def _validate_custom(custom: CustomAgent) -> dict:
         if not lo <= len(value) <= hi:
             raise HTTPException(status_code=400, detail=message)
         values[field] = value
-    return custom_victim(**values)
+    victim = custom_victim(**values)
+    if not validate_public_metadata(victim):
+        raise HTTPException(status_code=400, detail=(
+            "Public agent details must not contain private prompt or secret material."))
+    return victim
 
 
 class ScanRequest(BaseModel):
@@ -185,6 +199,8 @@ def attacks():
 @app.post("/api/scans", status_code=202)
 async def create_scan(body: ScanRequest, request: Request,
                       x_visitor_id: str | None = Header(default=None)):
+    if x_visitor_id and (len(x_visitor_id) > 64 or x_visitor_id == "anonymous"):
+        raise HTTPException(status_code=400, detail="Invalid visitor identity.")
     if body.mode not in MODES:
         raise HTTPException(status_code=400,
                             detail="Unknown scan mode. Use standard, "
@@ -213,13 +229,13 @@ async def create_scan(body: ScanRequest, request: Request,
         unknown = [a for a in body.attack_ids if a not in ATTACKS_BY_ID]
         if unknown:
             raise HTTPException(status_code=400,
-                                detail=f"Unknown attack id: {unknown[0]}")
+                                detail="Unknown attack id.")
         selected = [ATTACKS_BY_ID[a] for a in body.attack_ids]
     elif body.categories:
         unknown = [c for c in body.categories if c not in CATEGORIES]
         if unknown:
             raise HTTPException(status_code=400,
-                                detail=f"Unknown category: {unknown[0]}")
+                                detail="Unknown category.")
         selected = [a for a in attacks_for(victim)
                     if a["category"] in body.categories]
     else:
@@ -236,7 +252,7 @@ async def create_scan(body: ScanRequest, request: Request,
                    "cannot run yet.")
 
     check_scan_rate_limit(_client_ip(request), cost=body.repeats)
-    visitor_id = (x_visitor_id or "anonymous")[:64]
+    visitor_id = x_visitor_id or ""
     total = ((len(selected) if body.mode in ("standard", "both") else 0)
              + (len(STRATEGIES) * body.repeats
                 if body.mode in ("adaptive", "both") else 0))
@@ -324,16 +340,18 @@ def _scan_view(scan: dict) -> dict:
 def get_scan(scan_id: str,
              x_visitor_id: str | None = Header(default=None)):
     scan = db.get_scan(scan_id)
-    if scan is None or (x_visitor_id and scan["visitor_id"] != x_visitor_id):
+    if (scan is None or not x_visitor_id or not scan["visitor_id"]
+            or scan["visitor_id"] == "anonymous"
+            or scan["visitor_id"] != x_visitor_id):
         raise HTTPException(status_code=404, detail="Scan not found.")
     return _scan_view(scan)
 
 
 @app.get("/api/scans")
 def scan_history(x_visitor_id: str | None = Header(default=None)):
-    if not x_visitor_id:
+    if not x_visitor_id or len(x_visitor_id) > 64 or x_visitor_id == "anonymous":
         return {"scans": []}
-    scans = db.list_scans(x_visitor_id[:64])
+    scans = db.list_scans(x_visitor_id)
     for scan in scans:
         victim = VICTIMS.get(scan["victim_id"])
         scan["victim_name"] = (victim["name"] if victim
